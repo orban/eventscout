@@ -1,0 +1,79 @@
+# EventScout Source Configurations
+# Each source needs a parser implementation in eventscout/scraper/parsers/
+
+sources:
+  # Priority 1: Start here - simpler to scrape
+
+  funcheap:
+    name: "SF Funcheap"
+    url: "https://sf.funcheap.com/today/"
+    parser: "funcheap"
+    schedule: "0 */3 * * *"  # Every 3 hours
+    requires_js: false
+    enabled: true
+    extra:
+      # Additional URLs to scrape
+      urls:
+        - "https://sf.funcheap.com/today/"
+        - "https://sf.funcheap.com/tomorrow/"
+        - "https://sf.funcheap.com/this-weekend/"
+
+  dobay:
+    name: "Do Bay"
+    url: "https://dobay.co/events"
+    parser: "dobay"
+    schedule: "0 */4 * * *"  # Every 4 hours
+    requires_js: true
+    enabled: true
+
+  19hz:
+    name: "19hz"
+    url: "https://19hz.info/eventlisting_BayArea.php"
+    parser: "nineteenhz"
+    schedule: "0 */6 * * *"  # Every 6 hours
+    requires_js: false
+    enabled: true
+    extra:
+      # 19hz covers electronic music events
+      default_category: "Music"
+
+  # Priority 2: Add after core works
+
+  eventbrite:
+    name: "Eventbrite SF"
+    url: "https://www.eventbrite.com/d/ca--san-francisco/events/"
+    parser: "eventbrite"
+    schedule: "0 */2 * * *"  # Every 2 hours
+    requires_js: true
+    enabled: false  # Disabled until parser is implemented
+    extra:
+      areas:
+        - "san-francisco"
+        - "oakland"
+        - "berkeley"
+
+  meetup:
+    name: "Meetup"
+    url: "https://www.meetup.com/find/?location=us--ca--San%20Francisco"
+    parser: "meetup"
+    schedule: "0 */2 * * *"
+    requires_js: true
+    enabled: false  # Disabled until parser is implemented
+
+  # Priority 3: Future venue-specific sources
+
+  # the_chapel:
+  #   name: "The Chapel"
+  #   url: "https://www.thechapelsf.com/calendar"
+  #   parser: "thechapel"
+  #   schedule: "0 8 * * *"  # Once daily
+  #   requires_js: true
+  #   enabled: false
+
+  # sfjazz:
+  #   name: "SFJAZZ"
+  #   url: "https://www.sfjazz.org/calendar"
+  #   parser: "sfjazz"
+  #   schedule: "0 8 * * *"
+  #   requires_js: true
+  #   enabled: false

@@ -1,0 +1,166 @@
+"""EventScout main entry point.
+
+Runs the FastAPI web server with optional background scraping.
+"""
+
+import argparse
+import asyncio
+import logging
+import signal
+import sys
+from typing import NoReturn
+
+import uvicorn
+
+from eventscout.config import settings
+
+
+def setup_logging(debug: bool = False) -> None:
+    """Configure logging."""
+    level = logging.DEBUG if debug else getattr(logging, settings.log_level)
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+
+async def run_with_scraper(host: str, port: int, debug: bool) -> NoReturn:
+    """Run web server with background scraper."""
+    from eventscout.scraper.engine import ScraperEngine
+    from eventscout.web.app import app
+
+    # Set up scraper
+    engine = ScraperEngine()
+    await engine.start()
+
+    # Store engine reference for graceful shutdown
+    app.state.scraper_engine = engine
+
+    # Configure uvicorn
+    config = uvicorn.Config(
+        app,
+        host=host,
+        port=port,
+        log_level="debug" if debug else "info",
+    )
+    server = uvicorn.Server(config)
+
+    # Handle shutdown signals
+    loop = asyncio.get_event_loop()
+
+    def handle_shutdown():
+        asyncio.create_task(shutdown(server, engine))
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, handle_shutdown)
+
+    try:
+        await server.serve()
+    finally:
+        await engine.stop()
+
+
+async def shutdown(server: uvicorn.Server, engine) -> None:
+    """Gracefully shutdown server and scraper."""
+    logging.info("Shutting down...")
+    server.should_exit = True
+    await engine.stop()
+
+
+def run_web_only(host: str, port: int, debug: bool) -> None:
+    """Run web server only (no background scraping)."""
+    uvicorn.run(
+        "eventscout.web.app:app",
+        host=host,
+        port=port,
+        reload=debug,
+        log_level="debug" if debug else "info",
+    )
+
+
+def main() -> None:
+    """Main entry point."""
+    parser = argparse.ArgumentParser(
+        description="EventScout - Bay Area Event Discovery",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  eventscout                    # Start web server with scraper
+  eventscout --web-only         # Start web server only
+  eventscout --scrape-now       # Run scrapers once and exit
+  eventscout --debug            # Enable debug mode
+        """,
+    )
+    parser.add_argument(
+        "--host",
+        default=settings.host,
+        help=f"Host to bind to (default: {settings.host})",
+    )
+    parser.add_argument(
+        "--port",
+        "-p",
+        type=int,
+        default=settings.port,
+        help=f"Port to bind to (default: {settings.port})",
+    )
+    parser.add_argument(
+        "--debug",
+        "-d",
+        action="store_true",
+        help="Enable debug mode with auto-reload",
+    )
+    parser.add_argument(
+        "--web-only",
+        action="store_true",
+        help="Run web server without background scraper",
+    )
+    parser.add_argument(
+        "--scrape-now",
+        action="store_true",
+        help="Run all scrapers once and exit",
+    )
+    parser.add_argument(
+        "--source",
+        "-s",
+        help="Run specific source only (with --scrape-now)",
+    )
+
+    args = parser.parse_args()
+    setup_logging(args.debug)
+
+    logger = logging.getLogger(__name__)
+    logger.info("EventScout starting...")
+
+    # Ensure data directory exists
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.scrape_now:
+        # Run scrapers and exit
+        from eventscout.scraper.engine import ScraperEngine
+
+        async def scrape_once():
+            engine = ScraperEngine()
+            await engine.start()
+            results = await engine.run_once(args.source)
+            await engine.stop()
+            return results
+
+        results = asyncio.run(scrape_once())
+        print(f"\nScrape results: {results}")
+        total = sum(results.values())
+        print(f"Total events: {total}")
+        sys.exit(0)
+
+    if args.web_only:
+        logger.info(f"Starting web server at http://{args.host}:{args.port}")
+        run_web_only(args.host, args.port, args.debug)
+    else:
+        logger.info(
+            f"Starting web server with scraper at http://{args.host}:{args.port}"
+        )
+        asyncio.run(run_with_scraper(args.host, args.port, args.debug))
+
+
+if __name__ == "__main__":
+    main()

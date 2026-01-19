@@ -1,0 +1,187 @@
+{% extends "base.html" %}
+
+{% block title %}Calendar{% endblock %}
+
+{% block content %}
+<div class="bg-white rounded-lg shadow p-4">
+    <div class="flex items-center justify-between mb-4">
+        <h1 class="text-2xl font-bold text-gray-900">Event Calendar</h1>
+
+        <!-- Category filter for calendar -->
+        <select
+            id="calendar-category-filter"
+            class="px-3 py-2 border border-gray-300 rounded-md focus:ring-indigo-500 focus:border-indigo-500"
+        >
+            <option value="">All Categories</option>
+        </select>
+    </div>
+
+    <!-- Calendar container -->
+    <div id="calendar"></div>
+</div>
+
+<!-- Event popup modal -->
+<div id="event-modal" class="fixed inset-0 bg-black bg-opacity-50 hidden z-50">
+    <div class="flex items-center justify-center min-h-screen p-4">
+        <div class="bg-white rounded-lg shadow-xl max-w-lg w-full max-h-[90vh] overflow-y-auto">
+            <div class="p-6">
+                <div class="flex items-start justify-between mb-4">
+                    <h2 id="modal-title" class="text-xl font-bold text-gray-900"></h2>
+                    <button onclick="closeModal()" class="text-gray-400 hover:text-gray-600">
+                        <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                        </svg>
+                    </button>
+                </div>
+                <div id="modal-content" class="space-y-3 text-gray-600">
+                </div>
+                <div class="mt-6 flex gap-3">
+                    <a id="modal-link" href="#" target="_blank" class="flex-1 text-center px-4 py-2 bg-indigo-600 text-white font-medium rounded-lg hover:bg-indigo-700">
+                        View Details
+                    </a>
+                    <button onclick="closeModal()" class="px-4 py-2 bg-gray-200 text-gray-700 font-medium rounded-lg hover:bg-gray-300">
+                        Close
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+    let calendar;
+
+    document.addEventListener('DOMContentLoaded', function() {
+        const calendarEl = document.getElementById('calendar');
+
+        calendar = new FullCalendar.Calendar(calendarEl, {
+            initialView: 'dayGridMonth',
+            headerToolbar: {
+                left: 'prev,next today',
+                center: 'title',
+                right: 'dayGridMonth,timeGridWeek,listWeek'
+            },
+            events: function(info, successCallback, failureCallback) {
+                const category = document.getElementById('calendar-category-filter').value;
+                let url = `/api/events?start=${info.startStr}&end=${info.endStr}`;
+                if (category) {
+                    url += `&category=${encodeURIComponent(category)}`;
+                }
+
+                fetch(url)
+                    .then(response => response.json())
+                    .then(events => {
+                        // Color events by category
+                        const colorMap = {
+                            'Music': '#7c3aed',
+                            'Arts': '#ec4899',
+                            'Tech': '#3b82f6',
+                            'Food & Drink': '#f59e0b',
+                            'Sports & Fitness': '#10b981',
+                            'Community': '#6366f1',
+                            'Education': '#8b5cf6',
+                            'Social': '#f43f5e',
+                        };
+
+                        events.forEach(event => {
+                            const cat = event.extendedProps?.category;
+                            event.backgroundColor = colorMap[cat] || '#6b7280';
+                            event.borderColor = event.backgroundColor;
+                        });
+
+                        successCallback(events);
+                    })
+                    .catch(failureCallback);
+            },
+            eventClick: function(info) {
+                info.jsEvent.preventDefault();
+                showEventModal(info.event);
+            },
+            eventDidMount: function(info) {
+                // Add tooltip with venue
+                if (info.event.extendedProps.venue) {
+                    info.el.title = `${info.event.title} @ ${info.event.extendedProps.venue}`;
+                }
+            },
+            height: 'auto',
+            nowIndicator: true,
+        });
+
+        calendar.render();
+
+        // Load categories for filter
+        fetch('/api/stats')
+            .then(response => response.json())
+            .then(data => {
+                const select = document.getElementById('calendar-category-filter');
+                data.categories.forEach(cat => {
+                    const option = document.createElement('option');
+                    option.value = cat;
+                    option.textContent = cat;
+                    select.appendChild(option);
+                });
+            });
+
+        // Category filter change
+        document.getElementById('calendar-category-filter').addEventListener('change', function() {
+            calendar.refetchEvents();
+        });
+    });
+
+    function showEventModal(event) {
+        document.getElementById('modal-title').textContent = event.title;
+
+        let content = '';
+
+        // Date/time
+        if (event.start) {
+            const startDate = event.start.toLocaleDateString('en-US', {
+                weekday: 'long', year: 'numeric', month: 'long', day: 'numeric'
+            });
+            const startTime = event.start.toLocaleTimeString('en-US', {
+                hour: 'numeric', minute: '2-digit'
+            });
+            content += `<p><strong>When:</strong> ${startDate} at ${startTime}</p>`;
+        }
+
+        // Venue
+        if (event.extendedProps.venue) {
+            content += `<p><strong>Where:</strong> ${event.extendedProps.venue}</p>`;
+        }
+
+        // Category
+        if (event.extendedProps.category) {
+            content += `<p><strong>Category:</strong> ${event.extendedProps.category}</p>`;
+        }
+
+        // Price
+        if (event.extendedProps.price) {
+            content += `<p><strong>Price:</strong> ${event.extendedProps.price}</p>`;
+        }
+
+        document.getElementById('modal-content').innerHTML = content;
+        document.getElementById('modal-link').href = event.url;
+        document.getElementById('event-modal').classList.remove('hidden');
+    }
+
+    function closeModal() {
+        document.getElementById('event-modal').classList.add('hidden');
+    }
+
+    // Close modal on escape key
+    document.addEventListener('keydown', function(e) {
+        if (e.key === 'Escape') {
+            closeModal();
+        }
+    });
+
+    // Close modal on backdrop click
+    document.getElementById('event-modal').addEventListener('click', function(e) {
+        if (e.target === this) {
+            closeModal();
+        }
+    });
+</script>
+{% endblock %}

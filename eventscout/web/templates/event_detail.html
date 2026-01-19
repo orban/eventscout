@@ -1,0 +1,143 @@
+{% extends "base.html" %}
+
+{% block title %}{{ event.title }}{% endblock %}
+
+{% block content %}
+<div class="max-w-3xl mx-auto">
+    <!-- Back link -->
+    <a href="/" class="inline-flex items-center text-sm text-gray-600 hover:text-gray-900 mb-4">
+        <svg class="w-4 h-4 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7" />
+        </svg>
+        Back to events
+    </a>
+
+    <article class="bg-white rounded-lg shadow-lg overflow-hidden">
+        <!-- Event Image -->
+        {% if event.image_url %}
+        <div class="w-full h-64 bg-gray-100">
+            <img
+                src="{{ event.image_url }}"
+                alt="{{ event.title }}"
+                class="w-full h-full object-cover"
+                onerror="this.parentElement.style.display='none'"
+            >
+        </div>
+        {% endif %}
+
+        <div class="p-6">
+            <!-- Title -->
+            <h1 class="text-3xl font-bold text-gray-900 mb-4">{{ event.title }}</h1>
+
+            <!-- Badges -->
+            <div class="flex flex-wrap gap-2 mb-6">
+                {% if event.price %}
+                <span class="inline-flex items-center px-3 py-1 rounded-full text-sm font-medium
+                    {% if event.price == 'Free' %}
+                        bg-green-100 text-green-800
+                    {% else %}
+                        bg-blue-100 text-blue-800
+                    {% endif %}
+                ">
+                    {{ event.price }}
+                </span>
+                {% endif %}
+
+                {% if event.category %}
+                <span class="inline-flex items-center px-3 py-1 rounded-full text-sm font-medium bg-gray-100 text-gray-800">
+                    {{ event.category }}
+                </span>
+                {% endif %}
+            </div>
+
+            <!-- Details -->
+            <div class="space-y-4 mb-6">
+                <!-- Date & Time -->
+                <div class="flex items-start gap-3">
+                    <svg class="w-5 h-5 text-gray-400 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
+                    </svg>
+                    <div>
+                        <p class="font-medium text-gray-900">
+                            {% if event.start_time %}
+                            {{ event.start_time.strftime('%A, %B %d, %Y') }}
+                            {% endif %}
+                        </p>
+                        <p class="text-gray-600">
+                            {% if event.start_time %}
+                            {{ event.start_time.strftime('%I:%M %p') }}
+                            {% endif %}
+                            {% if event.end_time %}
+                            - {{ event.end_time.strftime('%I:%M %p') }}
+                            {% endif %}
+                        </p>
+                    </div>
+                </div>
+
+                <!-- Venue -->
+                {% if event.venue_name %}
+                <div class="flex items-start gap-3">
+                    <svg class="w-5 h-5 text-gray-400 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z" />
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 11a3 3 0 11-6 0 3 3 0 016 0z" />
+                    </svg>
+                    <div>
+                        <p class="font-medium text-gray-900">{{ event.venue_name }}</p>
+                        {% if event.venue_address %}
+                        <p class="text-gray-600">{{ event.venue_address }}</p>
+                        {% endif %}
+                    </div>
+                </div>
+                {% endif %}
+            </div>
+
+            <!-- Description -->
+            {% if event.description %}
+            <div class="prose prose-sm max-w-none mb-6">
+                <h2 class="text-lg font-semibold text-gray-900 mb-2">About this event</h2>
+                <p class="text-gray-700 whitespace-pre-wrap">{{ event.description }}</p>
+            </div>
+            {% endif %}
+
+            <!-- Action buttons -->
+            <div class="flex flex-wrap gap-3">
+                <a
+                    href="{{ event.url }}"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="inline-flex items-center px-4 py-2 bg-indigo-600 text-white font-medium rounded-lg hover:bg-indigo-700 transition-colors"
+                >
+                    View on source
+                    <svg class="ml-2 w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
+                    </svg>
+                </a>
+
+                {% if event.venue_address %}
+                <a
+                    href="https://www.google.com/maps/search/?api=1&query={{ event.venue_address | urlencode }}"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="inline-flex items-center px-4 py-2 bg-gray-200 text-gray-700 font-medium rounded-lg hover:bg-gray-300 transition-colors"
+                >
+                    Get directions
+                    <svg class="ml-2 w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 20l-5.447-2.724A1 1 0 013 16.382V5.618a1 1 0 011.447-.894L9 7m0 13l6-3m-6 3V7m6 10l4.553 2.276A1 1 0 0021 18.382V7.618a1 1 0 00-.553-.894L15 4m0 13V4m0 0L9 7" />
+                    </svg>
+                </a>
+                {% endif %}
+            </div>
+        </div>
+
+        <!-- Meta info -->
+        <div class="bg-gray-50 px-6 py-3 border-t border-gray-200">
+            <p class="text-xs text-gray-500">
+                Added {{ event.created_at.strftime('%b %d, %Y') if event.created_at else 'recently' }}
+                {% if event.updated_at %}
+                · Updated {{ event.updated_at.strftime('%b %d, %Y') }}
+                {% endif %}
+            </p>
+        </div>
+    </article>
+</div>
+{% endblock %}
