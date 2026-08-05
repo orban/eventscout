@@ -3,7 +3,7 @@
 from datetime import datetime, timedelta
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse
 
 from eventscout.database import Database, EventFilters
@@ -60,11 +60,12 @@ async def index(
 
     events = db.get_events(filters)
     categories = db.get_categories()
-    total_count = db.get_event_count()
+    total_count = db.get_event_count(include_inactive=False)
 
     return templates.TemplateResponse(
-        "index.html",
-        {
+        request=request,
+        name="index.html",
+        context={
             "request": request,
             "events": events,
             "categories": categories,
@@ -117,8 +118,9 @@ async def events_partial(
     events = db.get_events(filters)
 
     return templates.TemplateResponse(
-        "partials/event_list.html",
-        {
+        request=request,
+        name="partials/event_list.html",
+        context={
             "request": request,
             "events": events,
         },
@@ -137,12 +139,15 @@ async def event_detail(
     event = db.get_event_by_id(event_id)
     if not event:
         return HTMLResponse("Event not found", status_code=404)
+    event_sources = db.get_event_sources(event_id)
 
     return templates.TemplateResponse(
-        "event_detail.html",
-        {
+        request=request,
+        name="event_detail.html",
+        context={
             "request": request,
             "event": event,
+            "event_sources": event_sources,
         },
     )
 
@@ -155,11 +160,18 @@ async def calendar_view(
     templates = get_templates(request)
 
     return templates.TemplateResponse(
-        "calendar.html",
-        {
+        request=request,
+        name="calendar.html",
+        context={
             "request": request,
         },
     )
+
+
+@router.get("/health")
+async def health(db: Annotated[Database, Depends(get_db)]):
+    """Report application and database readiness."""
+    return {"status": "ok", **db.get_deduplication_stats()}
 
 
 @router.get("/api/events")
@@ -172,11 +184,7 @@ async def api_events(
     """API endpoint for calendar events (FullCalendar format)."""
     # Parse dates
     start_date = datetime.fromisoformat(start) if start else datetime.now()
-    end_date = (
-        datetime.fromisoformat(end)
-        if end
-        else start_date + timedelta(days=30)
-    )
+    end_date = datetime.fromisoformat(end) if end else start_date + timedelta(days=30)
 
     events = db.get_events_for_calendar(start_date, end_date)
 
@@ -185,6 +193,27 @@ async def api_events(
         events = [e for e in events if e.get("extendedProps", {}).get("category") == category]
 
     return events
+
+
+@router.get("/api/events/{event_id}/sources")
+async def api_event_sources(
+    event_id: int,
+    db: Annotated[Database, Depends(get_db)],
+):
+    """Return every source observation backing one canonical event."""
+    return [
+        {
+            "source": item.source_name,
+            "url": item.url,
+            "title": item.title,
+            "start_time": item.start_time.isoformat(),
+            "venue": item.venue_name,
+            "status": item.status,
+            "last_seen": item.last_seen.isoformat() if item.last_seen else None,
+            "is_stale": item.is_stale,
+        }
+        for item in db.get_event_sources(event_id)
+    ]
 
 
 @router.get("/api/sources")
@@ -211,7 +240,7 @@ async def api_stats(
 ):
     """API endpoint for statistics."""
     return {
-        "total_events": db.get_event_count(),
+        **db.get_deduplication_stats(),
         "categories": db.get_categories(),
         "sources": len(db.get_all_sources()),
     }

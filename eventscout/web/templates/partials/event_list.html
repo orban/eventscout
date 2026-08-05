@@ -76,6 +76,10 @@
                             {{ event.category }}
                         </span>
                         {% endif %}
+
+                        <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-indigo-50 text-indigo-700">
+                            {{ event.source_count }} source{% if event.source_count != 1 %}s{% endif %}
+                        </span>
                     </div>
                 </div>
 

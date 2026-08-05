@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
+from eventscout import __version__
 from eventscout.config import settings
 from eventscout.database import Database
 
@@ -13,10 +14,9 @@ from eventscout.database import Database
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan handler."""
-    # Startup
-    app.state.db = Database()
+    if not hasattr(app.state, "db"):
+        app.state.db = Database()
     yield
-    # Shutdown (nothing to clean up for SQLite)
 
 
 def create_app() -> FastAPI:
@@ -24,7 +24,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="EventScout",
         description="Bay Area Event Discovery",
-        version="0.1.0",
+        version=__version__,
         lifespan=lifespan,
     )
 
@@ -40,6 +40,7 @@ def create_app() -> FastAPI:
 
     # Register routes
     from eventscout.web.routes import router
+
     app.include_router(router)
 
     return app

@@ -5,7 +5,6 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger(__name__)
@@ -94,11 +93,7 @@ def load_sources() -> dict:
     sources = data.get("sources", {})
 
     # Filter to enabled sources only
-    enabled = {
-        name: config
-        for name, config in sources.items()
-        if config.get("enabled", True)
-    }
+    enabled = {name: config for name, config in sources.items() if config.get("enabled", True)}
 
     logger.info(f"Loaded {len(enabled)} enabled sources from {sources_path}")
     return enabled

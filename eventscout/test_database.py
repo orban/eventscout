@@ -1,0 +1,223 @@
+from datetime import datetime
+
+from eventscout.database import Database, Event, EventFilters
+
+
+def make_event(
+    *,
+    title: str,
+    start_time: datetime,
+    venue_name: str,
+    source_id: int,
+    source_event_id: str,
+    url: str,
+    description: str | None = None,
+    status: str = "scheduled",
+) -> Event:
+    return Event(
+        title=title,
+        start_time=start_time,
+        venue_name=venue_name,
+        source_id=source_id,
+        source_event_id=source_event_id,
+        url=url,
+        description=description,
+        category="Music",
+        status=status,
+    )
+
+
+def test_cross_source_duplicates_merge_and_keep_provenance(tmp_path):
+    db = Database(tmp_path / "events.db")
+    first_source = db.get_or_create_source("SF Station")
+    second_source = db.get_or_create_source("DoTheBay")
+
+    first = make_event(
+        title="Charles Wesley Godwin",
+        start_time=datetime(2026, 8, 4, 20, 0),
+        venue_name="The Regency Ballroom",
+        source_id=first_source.id,
+        source_event_id="sfstation-1",
+        url="https://www.sfstation.com/charles-wesley-godwin-e1",
+    )
+    second = make_event(
+        title="Charles Wesley Godwin!",
+        start_time=datetime(2026, 8, 4, 20, 0),
+        venue_name="Regency Ballroom",
+        source_id=second_source.id,
+        source_event_id="dothebay-1",
+        url="https://dothebay.com/events/2026/8/4/charles-wesley-godwin-tickets",
+        description="A complete event description from the second source.",
+    )
+
+    first_result = db.upsert_event_with_result(first)
+    second_result = db.upsert_event_with_result(second)
+
+    assert first_result.status == "created"
+    assert second_result.status == "merged"
+    assert second_result.event.id == first_result.event.id
+    assert db.get_event_count() == 1
+    assert second_result.event.description == second.description
+    assert {item.source_name for item in db.get_event_sources(first_result.event.id)} == {
+        "SF Station",
+        "DoTheBay",
+    }
+
+
+def test_same_title_at_different_venues_is_not_merged(tmp_path):
+    db = Database(tmp_path / "events.db")
+    source = db.get_or_create_source("Test")
+    other = db.get_or_create_source("Other")
+
+    db.upsert_event_with_result(
+        make_event(
+            title="Open Mic Night",
+            start_time=datetime(2026, 8, 4, 19, 0),
+            venue_name="The Knockout",
+            source_id=source.id,
+            source_event_id="one",
+            url="https://example.com/one",
+        )
+    )
+    result = db.upsert_event_with_result(
+        make_event(
+            title="Open Mic Night",
+            start_time=datetime(2026, 8, 4, 19, 0),
+            venue_name="Madrone Art Bar",
+            source_id=other.id,
+            source_event_id="two",
+            url="https://example.com/two",
+        )
+    )
+
+    assert result.status == "created"
+    assert db.get_event_count() == 2
+
+
+def test_separate_showtimes_are_not_merged(tmp_path):
+    db = Database(tmp_path / "events.db")
+    source = db.get_or_create_source("Source A")
+    other = db.get_or_create_source("Source B")
+
+    for source_row, event_id, hour in [(source, "early", 19), (other, "late", 21)]:
+        db.upsert_event_with_result(
+            make_event(
+                title="Kiasmos - II Reworked",
+                start_time=datetime(2026, 8, 4, hour, 30),
+                venue_name="Envelop at The Midway",
+                source_id=source_row.id,
+                source_event_id=event_id,
+                url=f"https://example.com/{event_id}",
+            )
+        )
+
+    assert db.get_event_count() == 2
+
+
+def test_source_filter_uses_all_provenance_not_only_primary_source(tmp_path):
+    db = Database(tmp_path / "events.db")
+    first_source = db.get_or_create_source("First")
+    second_source = db.get_or_create_source("Second")
+    event = make_event(
+        title="Shared Event",
+        start_time=datetime(2026, 8, 4, 20, 0),
+        venue_name="The Venue",
+        source_id=first_source.id,
+        source_event_id="first",
+        url="https://first.example/event",
+    )
+    db.upsert_event_with_result(event)
+    event.source_id = second_source.id
+    event.source_event_id = "second"
+    event.url = "https://second.example/event"
+    db.upsert_event_with_result(event)
+
+    events = db.get_events(EventFilters(source_id=second_source.id))
+
+    assert len(events) == 1
+    assert events[0].source_count == 2
+
+
+def test_event_only_becomes_stale_after_all_observations_are_stale(tmp_path):
+    db = Database(tmp_path / "events.db")
+    first_source = db.get_or_create_source("First")
+    second_source = db.get_or_create_source("Second")
+    event = make_event(
+        title="Shared Event",
+        start_time=datetime(2026, 8, 4, 20, 0),
+        venue_name="The Venue",
+        source_id=first_source.id,
+        source_event_id="first",
+        url="https://first.example/event",
+    )
+    db.upsert_event_with_result(event)
+    event.source_id = second_source.id
+    event.source_event_id = "second"
+    event.url = "https://second.example/event"
+    db.upsert_event_with_result(event)
+
+    db.mark_source_events_stale(first_source.id)
+    assert db.get_event_count() == 1
+
+    db.mark_source_events_stale(second_source.id)
+    assert db.get_event_count() == 0
+
+
+def test_refresh_is_idempotent_and_updates_the_observation(tmp_path):
+    db = Database(tmp_path / "events.db")
+    source = db.get_or_create_source("Source")
+    event = make_event(
+        title="A Show",
+        start_time=datetime(2026, 8, 4, 20, 0),
+        venue_name="The Venue",
+        source_id=source.id,
+        source_event_id="stable-id",
+        url="https://source.example/show",
+    )
+
+    first = db.upsert_event_with_result(event)
+    event.description = "Now with details"
+    second = db.upsert_event_with_result(event)
+
+    assert first.status == "created"
+    assert second.status == "updated"
+    assert db.get_event_count() == 1
+    assert db.get_observation_count() == 1
+    assert second.event.description == "Now with details"
+
+
+def test_cancelled_observation_hides_canonical_event_by_default(tmp_path):
+    db = Database(tmp_path / "events.db")
+    first_source = db.get_or_create_source("First")
+    second_source = db.get_or_create_source("Second")
+    event = make_event(
+        title="ZAYN",
+        start_time=datetime(2026, 8, 28, 20, 0),
+        venue_name="Chase Center",
+        source_id=first_source.id,
+        source_event_id="scheduled",
+        url="https://first.example/zayn",
+    )
+    db.upsert_event_with_result(event)
+    cancellation = make_event(
+        title="ZAYN - cancelled",
+        start_time=event.start_time,
+        venue_name=event.venue_name,
+        source_id=second_source.id,
+        source_event_id="cancelled",
+        url="https://second.example/zayn",
+        status="cancelled",
+    )
+
+    result = db.upsert_event_with_result(cancellation)
+
+    assert result.status == "merged"
+    assert result.event.status == "cancelled"
+    assert db.get_events() == []
+    assert db.get_event_count() == 1
+    assert db.get_event_count(include_inactive=False) == 0
+    assert len(db.get_events(EventFilters(include_inactive=True))) == 1
+    assert {item.status for item in db.get_event_sources(result.event.id)} == {
+        "scheduled",
+        "cancelled",
+    }

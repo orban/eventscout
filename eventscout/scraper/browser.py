@@ -2,8 +2,8 @@
 
 import asyncio
 import logging
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import AsyncIterator
 
 from playwright.async_api import Browser, BrowserContext, Page, async_playwright
 

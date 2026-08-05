@@ -7,6 +7,10 @@ data/
 # Python
 __pycache__/
 *.py[cod]
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
 *$py.class
 *.so
 .Python
