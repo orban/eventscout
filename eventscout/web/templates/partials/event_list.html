@@ -1,112 +1,146 @@
 {% if events %}
+<div class="mb-5 flex flex-wrap items-end justify-between gap-3">
+    <div>
+        <p class="text-xs font-black uppercase tracking-[0.18em] text-[#f05a2a]">Next up</p>
+        <h2 class="display-face mt-1 text-3xl font-bold text-[#121722]">Events, soonest first</h2>
+    </div>
+    <p class="text-sm font-semibold text-[#5d6573]">
+        Showing {{ events|length }} event{% if events|length != 1 %}s{% endif %}
+    </p>
+</div>
+
 <div class="space-y-4">
+    {% set date_group = namespace(current='') %}
     {% for event in events %}
-    <article class="bg-white rounded-lg shadow hover:shadow-md transition-shadow overflow-hidden">
-        <div class="flex">
-            <!-- Thumbnail -->
-            {% if event.image_url %}
-            <div class="w-32 h-32 flex-shrink-0">
-                <a href="/event/{{ event.id }}">
+        {% set event_date = event.start_time.strftime('%Y-%m-%d') if event.start_time else 'date-tba' %}
+        {% if event_date != date_group.current %}
+            <div class="date-divider flex items-center gap-4 pt-4 first:pt-0">
+                <h3 class="whitespace-nowrap text-sm font-black uppercase tracking-[0.13em] text-[#434a55]">
+                    {% if event.start_time %}
+                        {{ event.start_time.strftime('%A') }}
+                        <span class="font-semibold normal-case tracking-normal text-[#7a808b]">· {{ event.start_time.strftime('%B %d') }}</span>
+                    {% else %}
+                        Date to be announced
+                    {% endif %}
+                </h3>
+            </div>
+            {% set date_group.current = event_date %}
+        {% endif %}
+
+        <article class="event-card overflow-hidden rounded-2xl">
+            <div class="flex min-h-32">
+                <a href="/event/{{ event.id }}" class="event-media relative w-24 flex-none overflow-hidden sm:w-36" aria-label="View details for {{ event.title }}">
+                    {% if event.image_url %}
                     <img
                         src="{{ event.image_url }}"
-                        alt="{{ event.title }}"
-                        class="w-full h-full object-cover"
+                        alt=""
+                        class="absolute inset-0 h-full w-full object-cover transition duration-300 hover:scale-105"
                         loading="lazy"
-                        onerror="this.parentElement.parentElement.style.display='none'"
+                        onerror="this.style.display='none'"
                     >
+                    {% endif %}
+                    <span class="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/70 to-transparent px-2 pb-2 pt-8 text-center text-white sm:hidden">
+                        {% if event.start_time %}
+                        <span class="block text-[0.65rem] font-black uppercase tracking-[0.14em]">{{ event.start_time.strftime('%b') }}</span>
+                        <span class="block text-xl font-black leading-none">{{ event.start_time.strftime('%d') }}</span>
+                        {% endif %}
+                    </span>
                 </a>
-            </div>
-            {% endif %}
 
-            <div class="p-4 flex-1 min-w-0">
-                <div class="flex items-start justify-between">
-                    <div class="flex-1 min-w-0">
-                        <!-- Title -->
-                        <h3 class="text-lg font-semibold text-gray-900 truncate">
-                            <a href="/event/{{ event.id }}" class="hover:text-indigo-600">
-                                {{ event.title }}
-                            </a>
-                        </h3>
-
-                        <!-- Date & Time -->
-                        <div class="flex items-center gap-2 mt-1 text-sm text-gray-600">
-                            <svg class="w-4 h-4 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
-                            </svg>
+                <div class="flex min-w-0 flex-1 flex-col p-3.5 sm:p-5">
+                    <div class="flex min-w-0 flex-1 flex-col lg:flex-row lg:items-start lg:justify-between lg:gap-6">
+                        <div class="min-w-0">
                             {% if event.start_time %}
-                            <span>{{ event.start_time.strftime('%a, %b %d at %I:%M %p') }}</span>
+                            <time datetime="{{ event.start_time.isoformat() }}" class="mb-1.5 block text-xs font-black uppercase tracking-[0.12em] text-[#f05a2a]">
+                                {{ event.start_time.strftime('%I:%M %p').lstrip('0') }}
+                                {% if event.end_time %}–{{ event.end_time.strftime('%I:%M %p').lstrip('0') }}{% endif %}
+                            </time>
+                            {% endif %}
+
+                            <h4 class="text-base font-black leading-snug text-[#121722] sm:text-lg">
+                                <a href="/event/{{ event.id }}" class="line-clamp-2 hover:text-[#2f55e7] hover:underline hover:decoration-2 hover:underline-offset-4">
+                                    {{ event.title }}
+                                </a>
+                            </h4>
+
+                            {% if event.venue_name %}
+                            <p class="mt-2 flex items-start gap-1.5 text-sm leading-5 text-[#5d6573]">
+                                <svg class="mt-0.5 h-4 w-4 flex-none" aria-hidden="true" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 21s7-4.35 7-11a7 7 0 1 0-14 0c0 6.65 7 11 7 11Z" /><circle cx="12" cy="10" r="2.5" stroke-width="2" /></svg>
+                                <span class="line-clamp-1">{{ event.venue_name }}</span>
+                            </p>
                             {% endif %}
                         </div>
 
-                        <!-- Venue -->
-                        {% if event.venue_name %}
-                        <div class="flex items-center gap-2 mt-1 text-sm text-gray-600">
-                            <svg class="w-4 h-4 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z" />
-                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 11a3 3 0 11-6 0 3 3 0 016 0z" />
-                            </svg>
-                            <span class="truncate">{{ event.venue_name }}</span>
-                        </div>
-                        {% endif %}
-
-                        <!-- Description snippet -->
-                        {% if event.description %}
-                        <p class="mt-2 text-sm text-gray-600 line-clamp-2">
-                            {{ event.description[:200] }}{% if event.description|length > 200 %}...{% endif %}
-                        </p>
-                        {% endif %}
-                    </div>
-
-                    <!-- Price & Category badges -->
-                    <div class="flex flex-col items-end gap-2 ml-4 flex-shrink-0">
-                        {% if event.price %}
-                        <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium
-                            {% if event.price == 'Free' %}
-                                bg-green-100 text-green-800
-                            {% else %}
-                                bg-blue-100 text-blue-800
+                        <div class="mt-3 flex flex-wrap gap-1.5 lg:mt-0 lg:max-w-52 lg:justify-end">
+                            {% if event.price %}
+                            <span class="badge {% if event.price == 'Free' %}badge-free{% else %}badge-neutral{% endif %}">{{ event.price }}</span>
                             {% endif %}
-                        ">
-                            {{ event.price }}
-                        </span>
-                        {% endif %}
-
-                        {% if event.category %}
-                        <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-gray-100 text-gray-800">
-                            {{ event.category }}
-                        </span>
-                        {% endif %}
-
-                        <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-indigo-50 text-indigo-700">
-                            {{ event.source_count }} source{% if event.source_count != 1 %}s{% endif %}
-                        </span>
+                            {% if event.category %}
+                            <span class="badge badge-neutral">{{ event.category }}</span>
+                            {% endif %}
+                            {% if event.source_count > 1 %}
+                            <span class="badge badge-verified">
+                                <svg class="mr-1 h-3.5 w-3.5" aria-hidden="true" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M16.7 5.3a1 1 0 0 1 0 1.4l-8 8a1 1 0 0 1-1.4 0l-4-4a1 1 0 0 1 1.4-1.4L8 12.6l7.3-7.3a1 1 0 0 1 1.4 0Z" clip-rule="evenodd" /></svg>
+                                {{ event.source_count }} sources
+                            </span>
+                            {% endif %}
+                        </div>
                     </div>
-                </div>
 
-                <!-- Action -->
-                <div class="mt-3 flex items-center justify-between">
-                    <a
-                        href="{{ event.url }}"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        class="text-sm text-indigo-600 hover:text-indigo-800"
-                    >
-                        View on source →
-                    </a>
+                    <div class="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-[#e7e2d8] pt-3">
+                        <a href="/event/{{ event.id }}" class="text-link text-sm">Event details →</a>
+                        {% if event.url %}
+                        <a href="{{ event.url }}" target="_blank" rel="noopener noreferrer" class="text-sm font-semibold text-[#6b7280] hover:text-[#121722] hover:underline hover:underline-offset-4">Original listing ↗</a>
+                        {% endif %}
+                    </div>
                 </div>
             </div>
-        </div>
-    </article>
+        </article>
     {% endfor %}
 </div>
+
+{% if page > 1 or has_next %}
+<nav class="mt-8 flex items-center justify-between gap-4 border-t border-[#ded9cd] pt-6" aria-label="Event result pages">
+    <div>
+        {% if page > 1 %}
+        <a
+            href="/?page={{ page - 1 }}&date={{ current_date | urlencode }}&category={{ current_category | urlencode }}&search={{ current_search | urlencode }}"
+            class="button-secondary"
+            hx-get="/events?page={{ page - 1 }}"
+            hx-target="#event-list"
+            hx-include="[name='search'], [name='date'], [name='category']"
+            hx-indicator="#filter-loading"
+            hx-on::after-request="document.getElementById('event-list').scrollIntoView({ behavior: 'smooth', block: 'start' })"
+        >
+            ← Previous
+        </a>
+        {% endif %}
+    </div>
+    <span class="text-sm font-black uppercase tracking-[0.12em] text-[#5d6573]">Page {{ page }}</span>
+    <div>
+        {% if has_next %}
+        <a
+            href="/?page={{ page + 1 }}&date={{ current_date | urlencode }}&category={{ current_category | urlencode }}&search={{ current_search | urlencode }}"
+            class="button-primary"
+            hx-get="/events?page={{ page + 1 }}"
+            hx-target="#event-list"
+            hx-include="[name='search'], [name='date'], [name='category']"
+            hx-indicator="#filter-loading"
+            hx-on::after-request="document.getElementById('event-list').scrollIntoView({ behavior: 'smooth', block: 'start' })"
+        >
+            Next 50 →
+        </a>
+        {% endif %}
+    </div>
+</nav>
+{% endif %}
 {% else %}
-<div class="bg-white rounded-lg shadow p-8 text-center">
-    <svg class="mx-auto h-12 w-12 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9.172 16.172a4 4 0 015.656 0M9 10h.01M15 10h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-    </svg>
-    <h3 class="mt-2 text-sm font-medium text-gray-900">No events found</h3>
-    <p class="mt-1 text-sm text-gray-500">
-        Try adjusting your filters or check back later for new events.
-    </p>
+<div class="rounded-2xl border border-[#ded9cd] bg-[#fffdf8] px-6 py-14 text-center shadow-sm">
+    <div class="mx-auto grid h-14 w-14 place-items-center rounded-2xl bg-[#eeeae1] text-[#5d6573]">
+        <svg class="h-7 w-7" aria-hidden="true" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M4 6h16M7 3v6m10-6v6M5 10h14v10H5V10Zm4 4h.01M12 14h.01M15 14h.01M9 17h.01M12 17h.01" /></svg>
+    </div>
+    <h2 class="display-face mt-5 text-2xl font-bold text-[#121722]">No matching events</h2>
+    <p class="mx-auto mt-2 max-w-md text-sm leading-6 text-[#5d6573]">Try a broader search, another category, or a wider date range.</p>
+    <a href="/" class="button-primary mt-6">Clear filters</a>
 </div>
 {% endif %}

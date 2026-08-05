@@ -2,49 +2,51 @@
 
 {% block title %}Calendar{% endblock %}
 
-{% block content %}
-<div class="bg-white rounded-lg shadow p-4">
-    <div class="flex items-center justify-between mb-4">
-        <h1 class="text-2xl font-bold text-gray-900">Event Calendar</h1>
+{% block head %}
+<script src="https://cdn.jsdelivr.net/npm/fullcalendar@6.1.10/index.global.min.js"></script>
+{% endblock %}
 
-        <!-- Category filter for calendar -->
-        <select
-            id="calendar-category-filter"
-            class="px-3 py-2 border border-gray-300 rounded-md focus:ring-indigo-500 focus:border-indigo-500"
-        >
-            <option value="">All Categories</option>
+{% block content %}
+<section class="mb-7 flex flex-col gap-5 sm:flex-row sm:items-end sm:justify-between">
+    <div>
+        <p class="mb-2 text-xs font-black uppercase tracking-[0.22em] text-[#f05a2a]">Plan ahead</p>
+        <h1 class="display-face text-4xl font-bold leading-none text-[#121722] sm:text-5xl">Event calendar</h1>
+        <p class="mt-3 max-w-2xl text-[#5d6573]">Browse by month on larger screens or use the daily agenda on mobile.</p>
+    </div>
+    <div class="w-full sm:w-64">
+        <label for="calendar-category-filter" class="mb-1.5 block text-xs font-black uppercase tracking-[0.12em] text-[#5d6573]">Category</label>
+        <select id="calendar-category-filter" class="field-control">
+            <option value="">All categories</option>
         </select>
     </div>
+</section>
 
-    <!-- Calendar container -->
+<section class="rounded-2xl border border-[#ded9cd] bg-[#fffdf8] p-4 shadow-sm sm:p-6" aria-label="Events calendar">
     <div id="calendar"></div>
-</div>
+</section>
 
-<!-- Event popup modal -->
-<div id="event-modal" class="fixed inset-0 bg-black bg-opacity-50 hidden z-50">
-    <div class="flex items-center justify-center min-h-screen p-4">
-        <div class="bg-white rounded-lg shadow-xl max-w-lg w-full max-h-[90vh] overflow-y-auto">
-            <div class="p-6">
-                <div class="flex items-start justify-between mb-4">
-                    <h2 id="modal-title" class="text-xl font-bold text-gray-900"></h2>
-                    <button onclick="closeModal()" class="text-gray-400 hover:text-gray-600">
-                        <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
-                        </svg>
-                    </button>
-                </div>
-                <div id="modal-content" class="space-y-3 text-gray-600">
-                </div>
-                <div class="mt-6 flex gap-3">
-                    <a id="modal-link" href="#" target="_blank" class="flex-1 text-center px-4 py-2 bg-indigo-600 text-white font-medium rounded-lg hover:bg-indigo-700">
-                        View Details
-                    </a>
-                    <button onclick="closeModal()" class="px-4 py-2 bg-gray-200 text-gray-700 font-medium rounded-lg hover:bg-gray-300">
-                        Close
+<div id="event-modal" class="fixed inset-0 z-[60] hidden bg-slate-950/65 p-4 backdrop-blur-sm" aria-hidden="true">
+    <div class="flex min-h-full items-center justify-center">
+        <section class="w-full max-w-lg overflow-hidden rounded-2xl border border-white/10 bg-[#fffdf8] shadow-2xl" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+            <div class="border-b border-[#ded9cd] px-5 py-4 sm:px-6">
+                <div class="flex items-start justify-between gap-4">
+                    <div>
+                        <p class="mb-1 text-xs font-black uppercase tracking-[0.15em] text-[#f05a2a]">Event preview</p>
+                        <h2 id="modal-title" class="display-face text-2xl font-bold leading-tight text-[#121722]"></h2>
+                    </div>
+                    <button id="modal-close" type="button" onclick="closeModal()" class="grid h-11 w-11 flex-none place-items-center rounded-full border border-[#ded9cd] bg-white text-[#5d6573] hover:text-[#121722]" aria-label="Close event preview">
+                        <svg class="h-5 w-5" aria-hidden="true" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18 18 6M6 6l12 12" /></svg>
                     </button>
                 </div>
             </div>
-        </div>
+            <div class="px-5 py-5 sm:px-6">
+                <dl id="modal-content" class="space-y-4 text-sm"></dl>
+                <div class="mt-6 grid gap-2 sm:grid-cols-2">
+                    <a id="modal-link" href="#" class="button-primary">View event</a>
+                    <button type="button" onclick="closeModal()" class="button-secondary">Close</button>
+                </div>
+            </div>
+        </section>
     </div>
 </div>
 {% endblock %}
@@ -52,136 +54,140 @@
 {% block scripts %}
 <script>
     let calendar;
+    let modalTrigger;
 
-    document.addEventListener('DOMContentLoaded', function() {
+    const colorMap = {
+        'Music': '#7c3aed',
+        'Arts': '#db2777',
+        'Comedy': '#e4572e',
+        'Food & Drink': '#b76e00',
+        'Sports & Fitness': '#087f5b',
+        'Community': '#2f55e7',
+        'Education': '#6d4cc4',
+        'Theater': '#a1387a',
+    };
+
+    document.addEventListener('DOMContentLoaded', () => {
         const calendarEl = document.getElementById('calendar');
+        const categoryFilter = document.getElementById('calendar-category-filter');
+        const isMobile = window.matchMedia('(max-width: 640px)').matches;
 
         calendar = new FullCalendar.Calendar(calendarEl, {
-            initialView: 'dayGridMonth',
-            headerToolbar: {
+            initialView: isMobile ? 'mobileDay' : 'dayGridMonth',
+            headerToolbar: isMobile ? {
                 left: 'prev,next today',
                 center: 'title',
-                right: 'dayGridMonth,timeGridWeek,listWeek'
+                right: 'mobileDay,mobileWeek'
+            } : {
+                left: 'prev,next today',
+                center: 'title',
+                right: 'dayGridMonth,timeGridWeek,agendaWeek'
             },
-            events: function(info, successCallback, failureCallback) {
-                const category = document.getElementById('calendar-category-filter').value;
-                let url = `/api/events?start=${info.startStr}&end=${info.endStr}`;
-                if (category) {
-                    url += `&category=${encodeURIComponent(category)}`;
-                }
+            buttonText: { today: 'Today', month: 'Month', week: 'Week' },
+            views: {
+                mobileDay: { type: 'list', duration: { days: 1 }, buttonText: 'Day' },
+                mobileWeek: { type: 'list', duration: { days: 7 }, buttonText: 'Week' },
+                agendaWeek: { type: 'list', duration: { days: 7 }, buttonText: 'Agenda' },
+            },
+            events(info, successCallback, failureCallback) {
+                const params = new URLSearchParams({ start: info.startStr, end: info.endStr });
+                if (categoryFilter.value) params.set('category', categoryFilter.value);
 
-                fetch(url)
-                    .then(response => response.json())
+                fetch(`/api/events?${params}`)
+                    .then(response => {
+                        if (!response.ok) throw new Error(`Calendar request failed: ${response.status}`);
+                        return response.json();
+                    })
                     .then(events => {
-                        // Color events by category
-                        const colorMap = {
-                            'Music': '#7c3aed',
-                            'Arts': '#ec4899',
-                            'Tech': '#3b82f6',
-                            'Food & Drink': '#f59e0b',
-                            'Sports & Fitness': '#10b981',
-                            'Community': '#6366f1',
-                            'Education': '#8b5cf6',
-                            'Social': '#f43f5e',
-                        };
-
                         events.forEach(event => {
-                            const cat = event.extendedProps?.category;
-                            event.backgroundColor = colorMap[cat] || '#6b7280';
+                            const category = event.extendedProps?.category;
+                            event.backgroundColor = colorMap[category] || '#596273';
                             event.borderColor = event.backgroundColor;
                         });
-
                         successCallback(events);
                     })
                     .catch(failureCallback);
             },
-            eventClick: function(info) {
+            eventClick(info) {
                 info.jsEvent.preventDefault();
+                modalTrigger = info.el;
                 showEventModal(info.event);
             },
-            eventDidMount: function(info) {
-                // Add tooltip with venue
-                if (info.event.extendedProps.venue) {
-                    info.el.title = `${info.event.title} @ ${info.event.extendedProps.venue}`;
-                }
+            eventDidMount(info) {
+                const venue = info.event.extendedProps.venue;
+                info.el.title = venue ? `${info.event.title} at ${venue}` : info.event.title;
             },
             height: 'auto',
             nowIndicator: true,
+            dayMaxEvents: true,
         });
 
         calendar.render();
 
-        // Load categories for filter
         fetch('/api/stats')
             .then(response => response.json())
             .then(data => {
-                const select = document.getElementById('calendar-category-filter');
-                data.categories.forEach(cat => {
+                data.categories.forEach(category => {
                     const option = document.createElement('option');
-                    option.value = cat;
-                    option.textContent = cat;
-                    select.appendChild(option);
+                    option.value = category;
+                    option.textContent = category;
+                    categoryFilter.appendChild(option);
                 });
             });
 
-        // Category filter change
-        document.getElementById('calendar-category-filter').addEventListener('change', function() {
-            calendar.refetchEvents();
-        });
+        categoryFilter.addEventListener('change', () => calendar.refetchEvents());
     });
 
+    function addModalRow(container, label, value) {
+        if (!value) return;
+        const row = document.createElement('div');
+        row.className = 'grid gap-1 border-b border-[#e7e2d8] pb-3 last:border-0 last:pb-0 sm:grid-cols-[5rem_1fr]';
+        const term = document.createElement('dt');
+        term.className = 'font-black uppercase tracking-[0.1em] text-[#7a808b]';
+        term.textContent = label;
+        const detail = document.createElement('dd');
+        detail.className = 'font-semibold text-[#121722]';
+        detail.textContent = value;
+        row.append(term, detail);
+        container.appendChild(row);
+    }
+
     function showEventModal(event) {
+        const modal = document.getElementById('event-modal');
+        const content = document.getElementById('modal-content');
         document.getElementById('modal-title').textContent = event.title;
+        content.replaceChildren();
 
-        let content = '';
-
-        // Date/time
         if (event.start) {
-            const startDate = event.start.toLocaleDateString('en-US', {
-                weekday: 'long', year: 'numeric', month: 'long', day: 'numeric'
-            });
-            const startTime = event.start.toLocaleTimeString('en-US', {
-                hour: 'numeric', minute: '2-digit'
-            });
-            content += `<p><strong>When:</strong> ${startDate} at ${startTime}</p>`;
+            const date = event.start.toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+            const time = event.start.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+            addModalRow(content, 'When', `${date} at ${time}`);
         }
+        addModalRow(content, 'Where', event.extendedProps.venue);
+        addModalRow(content, 'Type', event.extendedProps.category);
+        addModalRow(content, 'Price', event.extendedProps.price);
 
-        // Venue
-        if (event.extendedProps.venue) {
-            content += `<p><strong>Where:</strong> ${event.extendedProps.venue}</p>`;
-        }
-
-        // Category
-        if (event.extendedProps.category) {
-            content += `<p><strong>Category:</strong> ${event.extendedProps.category}</p>`;
-        }
-
-        // Price
-        if (event.extendedProps.price) {
-            content += `<p><strong>Price:</strong> ${event.extendedProps.price}</p>`;
-        }
-
-        document.getElementById('modal-content').innerHTML = content;
         document.getElementById('modal-link').href = event.url;
-        document.getElementById('event-modal').classList.remove('hidden');
+        modal.classList.remove('hidden');
+        modal.setAttribute('aria-hidden', 'false');
+        document.body.classList.add('overflow-hidden');
+        document.getElementById('modal-close').focus();
     }
 
     function closeModal() {
-        document.getElementById('event-modal').classList.add('hidden');
+        const modal = document.getElementById('event-modal');
+        modal.classList.add('hidden');
+        modal.setAttribute('aria-hidden', 'true');
+        document.body.classList.remove('overflow-hidden');
+        if (modalTrigger) modalTrigger.focus();
     }
 
-    // Close modal on escape key
-    document.addEventListener('keydown', function(e) {
-        if (e.key === 'Escape') {
-            closeModal();
-        }
+    document.addEventListener('keydown', event => {
+        if (event.key === 'Escape') closeModal();
     });
 
-    // Close modal on backdrop click
-    document.getElementById('event-modal').addEventListener('click', function(e) {
-        if (e.target === this) {
-            closeModal();
-        }
+    document.getElementById('event-modal').addEventListener('click', event => {
+        if (event.target === event.currentTarget) closeModal();
     });
 </script>
 {% endblock %}

@@ -9,6 +9,7 @@ from fastapi.responses import HTMLResponse
 from eventscout.database import Database, EventFilters
 
 router = APIRouter()
+PAGE_SIZE = 50
 
 
 def get_db(request: Request) -> Database:
@@ -17,33 +18,28 @@ def get_db(request: Request) -> Database:
 
 
 def get_templates(request: Request):
-    """Dependency to get templates."""
+    """Dependency to get templates instance."""
     return request.app.state.templates
 
 
-@router.get("/", response_class=HTMLResponse)
-async def index(
-    request: Request,
-    db: Annotated[Database, Depends(get_db)],
-):
-    """Main page - event list view."""
-    templates = get_templates(request)
-
-    # Get filter parameters
-    search = request.query_params.get("search", "")
-    category = request.query_params.get("category", "")
-    date_filter = request.query_params.get("date", "upcoming")
-
-    # Build filters
-    filters = EventFilters(limit=50)
+def build_event_filters(
+    *,
+    search: str,
+    category: str,
+    date_filter: str,
+    page: int,
+) -> EventFilters:
+    """Build the shared list/partial filters for one results page."""
+    filters = EventFilters(
+        limit=PAGE_SIZE + 1,
+        offset=(page - 1) * PAGE_SIZE,
+    )
 
     if search:
         filters.search = search
-
     if category:
         filters.category = category
 
-    # Date filtering
     now = datetime.now()
     if date_filter == "today":
         filters.start_date = now.replace(hour=0, minute=0, second=0)
@@ -58,7 +54,32 @@ async def index(
     elif date_filter == "upcoming":
         filters.start_date = now
 
-    events = db.get_events(filters)
+    return filters
+
+
+@router.get("/", response_class=HTMLResponse)
+async def index(
+    request: Request,
+    db: Annotated[Database, Depends(get_db)],
+    page: int = 1,
+):
+    """Main page - event list view."""
+    templates = get_templates(request)
+
+    search = request.query_params.get("search", "")
+    category = request.query_params.get("category", "")
+    date_filter = request.query_params.get("date", "upcoming")
+    page = max(page, 1)
+
+    filters = build_event_filters(
+        search=search,
+        category=category,
+        date_filter=date_filter,
+        page=page,
+    )
+    results = db.get_events(filters)
+    events = results[:PAGE_SIZE]
+    has_next = len(results) > PAGE_SIZE
     categories = db.get_categories()
     total_count = db.get_event_count(include_inactive=False)
 
@@ -73,6 +94,8 @@ async def index(
             "current_search": search,
             "current_category": category,
             "current_date": date_filter,
+            "page": page,
+            "has_next": has_next,
         },
     )
 
@@ -89,33 +112,16 @@ async def events_partial(
     """HTMX partial - event list only (for dynamic filtering)."""
     templates = get_templates(request)
 
-    filters = EventFilters(
-        limit=50,
-        offset=(page - 1) * 50,
+    page = max(page, 1)
+    filters = build_event_filters(
+        search=search,
+        category=category,
+        date_filter=date,
+        page=page,
     )
-
-    if search:
-        filters.search = search
-
-    if category:
-        filters.category = category
-
-    # Date filtering
-    now = datetime.now()
-    if date == "today":
-        filters.start_date = now.replace(hour=0, minute=0, second=0)
-        filters.end_date = now.replace(hour=23, minute=59, second=59)
-    elif date == "tomorrow":
-        tomorrow = now + timedelta(days=1)
-        filters.start_date = tomorrow.replace(hour=0, minute=0, second=0)
-        filters.end_date = tomorrow.replace(hour=23, minute=59, second=59)
-    elif date == "week":
-        filters.start_date = now
-        filters.end_date = now + timedelta(days=7)
-    elif date == "upcoming":
-        filters.start_date = now
-
-    events = db.get_events(filters)
+    results = db.get_events(filters)
+    events = results[:PAGE_SIZE]
+    has_next = len(results) > PAGE_SIZE
 
     return templates.TemplateResponse(
         request=request,
@@ -123,6 +129,11 @@ async def events_partial(
         context={
             "request": request,
             "events": events,
+            "current_search": search,
+            "current_category": category,
+            "current_date": date,
+            "page": page,
+            "has_next": has_next,
         },
     )
 

@@ -3,68 +3,225 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>{% block title %}EventScout{% endblock %} - Bay Area Events</title>
+    <meta name="theme-color" content="#111827">
+    <title>{% block title %}EventScout{% endblock %} · San Francisco events</title>
 
-    <!-- Tailwind CSS via CDN -->
+    <!-- Local-first UI: a public deployment should compile/self-host Tailwind and add SRI to third-party assets. -->
     <script src="https://cdn.tailwindcss.com"></script>
-
-    <!-- HTMX -->
     <script src="https://unpkg.com/htmx.org@1.9.10"></script>
 
-    <!-- FullCalendar (for calendar view) -->
-    <script src="https://cdn.jsdelivr.net/npm/fullcalendar@6.1.10/index.global.min.js"></script>
-
     <style>
-        /* Custom styles */
-        .htmx-request {
-            opacity: 0.5;
-            transition: opacity 300ms;
-        }
-        .htmx-indicator {
-            display: none;
-        }
-        .htmx-request .htmx-indicator {
-            display: inline;
+        :root {
+            --ink: #121722;
+            --muted: #5d6573;
+            --paper: #f4f1e9;
+            --panel: #fffdf8;
+            --line: #ded9cd;
+            --cobalt: #2f55e7;
+            --cobalt-dark: #1f3db8;
+            --orange: #f05a2a;
+            --navy: #111827;
         }
 
-        /* FullCalendar customizations */
-        .fc-event {
-            cursor: pointer;
+        html { scroll-behavior: smooth; }
+        body {
+            color: var(--ink);
+            background:
+                radial-gradient(circle at 8% 0%, rgba(240, 90, 42, 0.08), transparent 28rem),
+                var(--paper);
+            font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
         }
-        .fc-event:hover {
-            opacity: 0.8;
+        ::selection { background: #cbd7ff; color: var(--ink); }
+        .display-face { font-family: Georgia, "Times New Roman", serif; letter-spacing: -0.035em; }
+        .skip-link {
+            position: fixed;
+            left: 1rem;
+            top: -5rem;
+            z-index: 100;
+            border-radius: 0.5rem;
+            background: white;
+            padding: 0.75rem 1rem;
+            color: var(--ink);
+            font-weight: 700;
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.18);
+        }
+        .skip-link:focus { top: 1rem; }
+        .focus-ring:focus-visible,
+        a:focus-visible,
+        button:focus-visible,
+        input:focus-visible,
+        select:focus-visible {
+            outline: 3px solid rgba(47, 85, 231, 0.35);
+            outline-offset: 3px;
+        }
+        .site-header {
+            background: rgba(17, 24, 39, 0.96);
+            backdrop-filter: blur(18px);
+            border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+        }
+        .nav-link {
+            display: inline-flex;
+            min-height: 2.5rem;
+            align-items: center;
+            gap: 0.45rem;
+            border-radius: 999px;
+            padding: 0.5rem 0.9rem;
+            color: #cbd5e1;
+            font-size: 0.875rem;
+            font-weight: 700;
+            transition: 150ms ease;
+        }
+        .nav-link:hover { color: white; background: rgba(255, 255, 255, 0.08); }
+        .nav-link[aria-current="page"] { color: var(--ink); background: white; }
+        .filter-shell {
+            border: 1px solid rgba(18, 23, 34, 0.1);
+            background: rgba(255, 253, 248, 0.92);
+            box-shadow: 0 18px 60px rgba(30, 36, 50, 0.08);
+            backdrop-filter: blur(16px);
+        }
+        .field-control {
+            width: 100%;
+            min-height: 3rem;
+            border: 1px solid #cfc9bc;
+            border-radius: 0.75rem;
+            background: white;
+            color: var(--ink);
+            padding: 0.7rem 0.9rem;
+            font-size: 0.9375rem;
+            transition: border-color 150ms ease, box-shadow 150ms ease;
+        }
+        .field-control:hover { border-color: #aaa397; }
+        .field-control:focus {
+            border-color: var(--cobalt);
+            box-shadow: 0 0 0 4px rgba(47, 85, 231, 0.1);
+            outline: none;
+        }
+        .event-card {
+            border: 1px solid rgba(18, 23, 34, 0.1);
+            background: var(--panel);
+            box-shadow: 0 2px 0 rgba(18, 23, 34, 0.04);
+            transition: transform 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+        }
+        .event-card:hover {
+            transform: translateY(-2px);
+            border-color: rgba(47, 85, 231, 0.35);
+            box-shadow: 0 14px 34px rgba(30, 36, 50, 0.1);
+        }
+        .event-media {
+            background:
+                linear-gradient(135deg, rgba(47, 85, 231, 0.15), rgba(240, 90, 42, 0.12)),
+                #ece8de;
+        }
+        .date-divider::after {
+            content: "";
+            height: 1px;
+            flex: 1;
+            background: var(--line);
+        }
+        .badge {
+            display: inline-flex;
+            min-height: 1.75rem;
+            align-items: center;
+            border-radius: 999px;
+            padding: 0.3rem 0.65rem;
+            font-size: 0.75rem;
+            font-weight: 750;
+            line-height: 1;
+        }
+        .badge-neutral { background: #eeece6; color: #434a55; }
+        .badge-free { background: #dff6e7; color: #176b3a; }
+        .badge-verified { background: #e7edff; color: #2446bf; }
+        .button-primary {
+            display: inline-flex;
+            min-height: 2.75rem;
+            align-items: center;
+            justify-content: center;
+            border-radius: 0.75rem;
+            background: var(--cobalt);
+            padding: 0.65rem 1rem;
+            color: white;
+            font-size: 0.875rem;
+            font-weight: 800;
+            transition: 150ms ease;
+        }
+        .button-primary:hover { background: var(--cobalt-dark); transform: translateY(-1px); }
+        .button-secondary {
+            display: inline-flex;
+            min-height: 2.75rem;
+            align-items: center;
+            justify-content: center;
+            border: 1px solid var(--line);
+            border-radius: 0.75rem;
+            background: white;
+            padding: 0.65rem 1rem;
+            color: var(--ink);
+            font-size: 0.875rem;
+            font-weight: 750;
+            transition: 150ms ease;
+        }
+        .button-secondary:hover { border-color: #aaa397; background: #faf8f3; }
+        .text-link { color: var(--cobalt); font-weight: 750; }
+        .text-link:hover { color: var(--cobalt-dark); text-decoration: underline; text-underline-offset: 3px; }
+        .htmx-request { opacity: 0.45; transition: opacity 180ms ease; }
+        .htmx-indicator { display: none; }
+        .htmx-request .htmx-indicator, .htmx-request.htmx-indicator { display: inline-flex; }
+        .fc { --fc-border-color: #ded9cd; --fc-button-bg-color: #2f55e7; --fc-button-border-color: #2f55e7; --fc-button-hover-bg-color: #1f3db8; --fc-button-hover-border-color: #1f3db8; }
+        .fc .fc-toolbar-title { font-family: Georgia, "Times New Roman", serif; font-size: 1.65rem; letter-spacing: -0.025em; }
+        .fc .fc-button { border-radius: 0.6rem; font-weight: 700; box-shadow: none; }
+        .fc-event { cursor: pointer; border-radius: 0.3rem; }
+        .fc-event:hover { opacity: 0.86; }
+
+        @media (max-width: 440px) {
+            .nav-link svg { display: none; }
+            .nav-link { padding-inline: 0.7rem; }
+        }
+        @media (max-width: 640px) {
+            .fc .fc-toolbar { align-items: flex-start; flex-direction: column; gap: 0.75rem; }
+            .fc .fc-toolbar-chunk:last-child { width: 100%; display: flex; }
+            .fc .fc-toolbar-chunk:last-child .fc-button-group { width: 100%; }
+            .fc .fc-toolbar-chunk:last-child .fc-button { flex: 1; }
+        }
+        @media (prefers-reduced-motion: reduce) {
+            *, *::before, *::after { scroll-behavior: auto !important; transition-duration: 0.01ms !important; }
         }
     </style>
 
     {% block head %}{% endblock %}
 </head>
-<body class="bg-gray-100 min-h-screen">
-    <!-- Navigation -->
-    <nav class="bg-indigo-600 text-white shadow-lg">
-        <div class="max-w-7xl mx-auto px-4 py-4">
-            <div class="flex items-center justify-between">
-                <a href="/" class="text-2xl font-bold">EventScout</a>
-                <div class="flex gap-4">
-                    <a href="/" class="hover:text-indigo-200 {% if request.url.path == '/' %}underline{% endif %}">
-                        List View
-                    </a>
-                    <a href="/calendar" class="hover:text-indigo-200 {% if request.url.path == '/calendar' %}underline{% endif %}">
-                        Calendar
-                    </a>
-                </div>
-            </div>
-        </div>
-    </nav>
+<body class="min-h-screen antialiased">
+    <a href="#main-content" class="skip-link">Skip to events</a>
 
-    <!-- Main Content -->
-    <main class="max-w-7xl mx-auto px-4 py-6">
+    <header class="site-header sticky top-0 z-50 text-white">
+        <div class="mx-auto flex max-w-7xl items-center justify-between gap-4 px-4 py-3 sm:px-6 lg:px-8">
+            <a href="/" class="group flex items-center gap-3 rounded-lg" aria-label="EventScout home">
+                <span class="grid h-10 w-10 place-items-center rounded-xl bg-[#f05a2a] text-sm font-black tracking-tight text-white shadow-lg shadow-orange-950/20">ES</span>
+                <span>
+                    <span class="block text-lg font-black leading-none tracking-tight">EventScout</span>
+                    <span class="mt-1 hidden text-[0.68rem] font-bold uppercase tracking-[0.16em] text-slate-400 sm:block">San Francisco event index</span>
+                </span>
+            </a>
+
+            <nav class="flex items-center gap-1" aria-label="Primary navigation">
+                <a href="/" class="nav-link" {% if request.url.path == '/' %}aria-current="page"{% endif %}>
+                    <svg class="h-4 w-4" aria-hidden="true" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16" /></svg>
+                    Discover
+                </a>
+                <a href="/calendar" class="nav-link" {% if request.url.path == '/calendar' %}aria-current="page"{% endif %}>
+                    <svg class="h-4 w-4" aria-hidden="true" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7V3m8 4V3M5 11h14M5 21h14a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2Z" /></svg>
+                    Calendar
+                </a>
+            </nav>
+        </div>
+    </header>
+
+    <main id="main-content" class="mx-auto min-h-[calc(100vh-12rem)] max-w-7xl px-4 py-8 sm:px-6 sm:py-10 lg:px-8">
         {% block content %}{% endblock %}
     </main>
 
-    <!-- Footer -->
-    <footer class="bg-gray-800 text-gray-400 py-4 mt-8">
-        <div class="max-w-7xl mx-auto px-4 text-center text-sm">
-            EventScout - Bay Area Event Discovery
+    <footer class="mt-12 border-t border-slate-300/70 bg-[#111827] py-8 text-slate-300">
+        <div class="mx-auto flex max-w-7xl flex-col gap-3 px-4 text-sm sm:flex-row sm:items-center sm:justify-between sm:px-6 lg:px-8">
+            <p class="font-semibold text-white">EventScout</p>
+            <p>Multiple sources. One cleaner San Francisco calendar.</p>
         </div>
     </footer>
 
