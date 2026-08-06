@@ -76,13 +76,13 @@ class Settings(BaseSettings):
 settings = Settings()
 
 
-def load_sources() -> dict:
-    """Load source configurations from sources.yaml.
+def load_sources(sources_path: Path | None = None) -> dict:
+    """Load enabled source configurations from sources.yaml, keyed by source ID.
 
-    Returns:
-        Dictionary of source configurations keyed by source ID.
+    Each config carries a `priority` trust rank: explicit in yaml, else file position,
+    numbered across every source so disabling one does not renumber the rest.
     """
-    sources_path = settings.sources_file
+    sources_path = sources_path or settings.sources_file
     if not sources_path.exists():
         logger.warning(f"Sources file not found: {sources_path}")
         return {}
@@ -92,8 +92,11 @@ def load_sources() -> dict:
 
     sources = data.get("sources", {})
 
-    # Filter to enabled sources only
-    enabled = {name: config for name, config in sources.items() if config.get("enabled", True)}
+    enabled = {}
+    for rank, (name, config) in enumerate(sources.items(), start=1):
+        if not config.get("enabled", True):
+            continue
+        enabled[name] = {**config, "priority": int(config.get("priority", rank))}
 
     logger.info(f"Loaded {len(enabled)} enabled sources from {sources_path}")
     return enabled

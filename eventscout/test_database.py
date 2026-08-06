@@ -1,3 +1,4 @@
+import sqlite3
 from datetime import datetime
 
 from eventscout.database import Database, Event, EventFilters
@@ -25,6 +26,116 @@ def make_event(
         category="Music",
         status=status,
     )
+
+
+def test_connections_run_in_wal_mode(tmp_path):
+    db = Database(tmp_path / "events.db")
+
+    with db.connection() as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+
+
+def test_two_connections_write_while_a_reader_holds_a_snapshot(tmp_path):
+    db = Database(tmp_path / "events.db")
+
+    with db.connection() as reader:
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM sources").fetchone()
+
+        with db.connection(immediate=True) as first:
+            first.execute("INSERT INTO sources (key, name) VALUES ('one', 'One')")
+        with db.connection(immediate=True) as second:
+            second.execute("INSERT INTO sources (key, name) VALUES ('two', 'Two')")
+
+        assert reader.execute("SELECT COUNT(*) AS count FROM sources").fetchone()["count"] == 0
+
+    assert {source.key for source in db.get_all_sources()} == {"one", "two"}
+
+
+def test_a_renamed_source_keeps_its_row_when_the_key_is_unchanged(tmp_path):
+    db = Database(tmp_path / "events.db")
+
+    original = db.get_or_create_source("dothebay", "DoTheBay")
+    renamed = db.get_or_create_source("dothebay", "Do The Bay")
+
+    assert renamed.id == original.id
+    assert renamed.name == "Do The Bay"
+    assert len(db.get_all_sources()) == 1
+
+
+def test_a_database_predating_source_keys_migrates_and_adopts_by_display_name(tmp_path):
+    path = tmp_path / "events.db"
+    legacy = sqlite3.connect(path)
+    legacy.execute(
+        """
+        CREATE TABLE sources (
+            id INTEGER PRIMARY KEY,
+            name TEXT UNIQUE NOT NULL,
+            last_scraped DATETIME,
+            last_success BOOLEAN,
+            events_found INTEGER DEFAULT 0
+        )
+        """
+    )
+    legacy.execute("INSERT INTO sources (name, events_found) VALUES ('SF Funcheap', 12)")
+    legacy.commit()
+    legacy.close()
+
+    db = Database(path)
+    adopted = db.get_or_create_source("funcheap", "SF Funcheap", priority=3)
+
+    assert adopted.key == "funcheap"
+    assert adopted.priority == 3
+    assert adopted.events_found == 12
+    assert len(db.get_all_sources()) == 1
+
+
+def test_reopening_a_database_reruns_the_migration_cleanly(tmp_path):
+    path = tmp_path / "events.db"
+    first = Database(path)
+    first.get_or_create_source("funcheap", "SF Funcheap", priority=3)
+
+    second = Database(path)
+
+    sources = second.get_all_sources()
+    assert [(source.key, source.priority) for source in sources] == [("funcheap", 3)]
+
+
+def test_a_failed_run_leaves_the_last_success_and_count_untouched(tmp_path):
+    db = Database(tmp_path / "events.db")
+    source = db.get_or_create_source("funcheap", "SF Funcheap")
+    succeeded_at = datetime(2026, 8, 5, 9, 0)
+    failed_at = datetime(2026, 8, 5, 10, 0)
+
+    db.update_source_stats(source.id, success=True, events_found=42, now=succeeded_at)
+    db.update_source_stats(source.id, success=False, events_found=0, now=failed_at)
+
+    stored = db.get_all_sources()[0]
+    assert stored.last_success_at == succeeded_at
+    assert stored.events_found == 42
+    assert stored.last_scraped == failed_at
+    assert not stored.last_success
+
+
+def test_observation_last_seen_uses_the_passed_time(tmp_path):
+    db = Database(tmp_path / "events.db")
+    source = db.get_or_create_source("funcheap", "SF Funcheap")
+    event = make_event(
+        title="A Show",
+        start_time=datetime(2026, 8, 4, 20, 0),
+        venue_name="The Venue",
+        source_id=source.id,
+        source_event_id="stable-id",
+        url="https://source.example/show",
+    )
+    inserted_at = datetime(2026, 8, 1, 8, 15)
+    refreshed_at = datetime(2026, 8, 2, 8, 15)
+
+    result = db.upsert_event_with_result(event, now=inserted_at)
+    assert db.get_event_sources(result.event.id)[0].last_seen == inserted_at
+
+    db.upsert_event_with_result(event, now=refreshed_at)
+    assert db.get_event_sources(result.event.id)[0].last_seen == refreshed_at
 
 
 def test_cross_source_duplicates_merge_and_keep_provenance(tmp_path):

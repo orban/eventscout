@@ -1,10 +1,17 @@
 # EventScout source registry. Parsers fail closed when a run yields fewer than
 # minimum_expected_events, preserving the previous good snapshot.
+#
+# priority ranks how much a source is trusted when two sources disagree about the
+# same event: 1 is the most trusted, and the lowest-numbered source with a non-null
+# value wins each field. Specialist and hand-curated listings outrank broad
+# aggregators, which carry more events but thinner, noisier metadata. A source with
+# no explicit priority falls back to its position in this file.
 sources:
   funcheap:
     name: "SF Funcheap"
     url: "https://sf.funcheap.com/events/san-francisco/"
     parser: "funcheap"
+    priority: 3
     schedule: "15 */3 * * *"
     requires_js: false
     enabled: true
@@ -16,6 +23,7 @@ sources:
     name: "DoTheBay"
     url: "https://dothebay.com/events/{date}"
     parser: "dobay"
+    priority: 2
     schedule: "30 */4 * * *"
     requires_js: true
     enabled: true
@@ -30,6 +38,7 @@ sources:
     name: "SF Station"
     url: "https://www.sfstation.com/calendar/{date}"
     parser: "sfstation"
+    priority: 4
     schedule: "45 */4 * * *"
     requires_js: false
     enabled: true
@@ -43,6 +52,7 @@ sources:
     name: "19Hz"
     url: "https://19hz.info/eventlisting_BayArea.php"
     parser: "nineteenhz"
+    priority: 1
     schedule: "0 */6 * * *"
     requires_js: false
     enabled: true

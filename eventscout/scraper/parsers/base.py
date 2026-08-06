@@ -21,6 +21,8 @@ class SourceConfig:
     name: str
     url: str
     parser: str
+    key: str = ""
+    priority: int = 0
     schedule: str = "0 */2 * * *"
     requires_js: bool = False
     enabled: bool = True

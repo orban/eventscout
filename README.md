@@ -49,6 +49,8 @@ python3 -m venv .venv
 
 Open <http://127.0.0.1:8000>. The SQLite database is written to `data/eventscout.db` and is intentionally ignored by Git.
 
+The database runs in WAL mode so a scrape and the web process can work on it at once. That means the on-disk database is three files: copying `eventscout.db` alone can produce a stale or torn backup. Back it up with `sqlite3 data/eventscout.db ".backup backup.db"`, or copy `eventscout.db`, `eventscout.db-wal`, and `eventscout.db-shm` together while nothing is writing.
+
 Run one source during development:
 
 ```bash

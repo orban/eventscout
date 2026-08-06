@@ -18,6 +18,8 @@ from eventscout.config import settings
 sqlite3.register_adapter(datetime, lambda value: value.isoformat(" "))
 sqlite3.register_converter("DATETIME", lambda raw: datetime.fromisoformat(raw.decode()))
 
+BUSY_TIMEOUT_MS = 5000
+
 TRACKING_QUERY_KEYS = {
     "fbclid",
     "gclid",
@@ -73,8 +75,11 @@ class Source:
 
     id: int | None = None
     name: str = ""
+    key: str | None = None
+    priority: int | None = None
     last_scraped: datetime | None = None
     last_success: bool | None = None
+    last_success_at: datetime | None = None
     events_found: int = 0
 
 
@@ -119,8 +124,11 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS sources (
     id INTEGER PRIMARY KEY,
     name TEXT UNIQUE NOT NULL,
+    key TEXT UNIQUE,
+    priority INTEGER,
     last_scraped DATETIME,
     last_success BOOLEAN,
+    last_success_at DATETIME,
     events_found INTEGER DEFAULT 0
 );
 
@@ -296,6 +304,7 @@ def _row_to_event(row: sqlite3.Row) -> Event:
 def _row_to_source(row: sqlite3.Row) -> Source:
     data = dict(row)
     data["last_scraped"] = _parse_datetime(data.get("last_scraped"))
+    data["last_success_at"] = _parse_datetime(data.get("last_success_at"))
     return Source(**data)
 
 
@@ -308,13 +317,20 @@ class Database:
         self._init_schema()
 
     @contextmanager
-    def connection(self) -> Iterator[sqlite3.Connection]:
+    def connection(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        """Open a connection; `immediate` takes the write lock up front via BEGIN IMMEDIATE."""
         conn = sqlite3.connect(
             self.db_path,
             detect_types=sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES,
+            timeout=BUSY_TIMEOUT_MS / 1000,
+            isolation_level=None if immediate else "DEFERRED",
         )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+        if immediate:
+            conn.execute("BEGIN IMMEDIATE")
         try:
             yield conn
             conn.commit()
@@ -334,6 +350,16 @@ class Database:
                     "ALTER TABLE events ADD COLUMN status TEXT NOT NULL DEFAULT 'scheduled'"
                 )
             conn.executescript(SCHEMA)
+            source_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(sources)").fetchall()
+            }
+            if "key" not in source_columns:
+                conn.execute("ALTER TABLE sources ADD COLUMN key TEXT")
+                conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_sources_key ON sources(key)")
+            if "priority" not in source_columns:
+                conn.execute("ALTER TABLE sources ADD COLUMN priority INTEGER")
+            if "last_success_at" not in source_columns:
+                conn.execute("ALTER TABLE sources ADD COLUMN last_success_at DATETIME")
             observation_columns = {
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(event_observations)").fetchall()
@@ -349,6 +375,7 @@ class Database:
             self._backfill_observations(conn)
 
     def _backfill_observations(self, conn: sqlite3.Connection) -> None:
+        now = datetime.now()
         rows = conn.execute(
             """
             SELECT * FROM events
@@ -368,8 +395,8 @@ class Database:
                 """
                 INSERT INTO event_observations (
                     event_id, source_id, source_event_id, url, normalized_url,
-                    title, start_time, venue_name, status, is_stale
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    title, start_time, venue_name, status, last_seen, is_stale
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     event.id,
@@ -381,29 +408,59 @@ class Database:
                     event.start_time,
                     event.venue_name,
                     event.status,
+                    now,
                     event.is_stale,
                 ),
             )
 
-    def get_or_create_source(self, name: str) -> Source:
+    def get_or_create_source(
+        self, key: str, name: str | None = None, priority: int | None = None
+    ) -> Source:
+        """Resolve a source by its yaml key, adopting a legacy row that predates keys."""
+        display_name = name or key
         with self.connection() as conn:
-            row = conn.execute("SELECT * FROM sources WHERE name = ?", (name,)).fetchone()
-            if row:
-                return _row_to_source(row)
-            row = conn.execute(
-                "INSERT INTO sources (name) VALUES (?) RETURNING *", (name,)
-            ).fetchone()
-            return _row_to_source(row)
+            row = conn.execute("SELECT id FROM sources WHERE key = ?", (key,)).fetchone()
+            if not row:
+                legacy = conn.execute(
+                    "SELECT id FROM sources WHERE key IS NULL AND name = ?", (display_name,)
+                ).fetchone()
+                if legacy:
+                    conn.execute("UPDATE sources SET key = ? WHERE id = ?", (key, legacy["id"]))
+                else:
+                    conn.execute(
+                        "INSERT INTO sources (key, name) VALUES (?, ?)", (key, display_name)
+                    )
+            conn.execute(
+                "UPDATE sources SET name = ?, priority = COALESCE(?, priority) WHERE key = ?",
+                (display_name, priority, key),
+            )
+            return _row_to_source(
+                conn.execute("SELECT * FROM sources WHERE key = ?", (key,)).fetchone()
+            )
 
-    def update_source_stats(self, source_id: int, success: bool, events_found: int) -> None:
+    def update_source_stats(
+        self,
+        source_id: int,
+        success: bool,
+        events_found: int,
+        now: datetime | None = None,
+    ) -> None:
+        """Record a run; a failure leaves the last successful count and time intact."""
+        now = now or datetime.now()
         with self.connection() as conn:
+            if not success:
+                conn.execute(
+                    "UPDATE sources SET last_scraped = ?, last_success = FALSE WHERE id = ?",
+                    (now, source_id),
+                )
+                return
             conn.execute(
                 """
                 UPDATE sources
-                SET last_scraped = CURRENT_TIMESTAMP, last_success = ?, events_found = ?
+                SET last_scraped = ?, last_success = TRUE, last_success_at = ?, events_found = ?
                 WHERE id = ?
                 """,
-                (success, events_found, source_id),
+                (now, now, events_found, source_id),
             )
 
     def get_all_sources(self) -> list[Source]:
@@ -411,15 +468,16 @@ class Database:
             rows = conn.execute("SELECT * FROM sources ORDER BY name").fetchall()
             return [_row_to_source(row) for row in rows]
 
-    def upsert_event(self, event: Event) -> Event:
-        return self.upsert_event_with_result(event).event
+    def upsert_event(self, event: Event, now: datetime | None = None) -> Event:
+        return self.upsert_event_with_result(event, now=now).event
 
-    def upsert_event_with_result(self, event: Event) -> UpsertResult:
+    def upsert_event_with_result(self, event: Event, now: datetime | None = None) -> UpsertResult:
         if not event.title or not event.start_time or not event.url:
             raise ValueError("event title, start_time, and url are required")
         if event.source_id is None or not event.source_event_id:
             raise ValueError("event source_id and source_event_id are required")
 
+        now = now or datetime.now()
         event.canonical_key = canonical_key(event)
         with self.connection() as conn:
             observation = conn.execute(
@@ -431,15 +489,15 @@ class Database:
             ).fetchone()
             if observation:
                 event_id = observation["event_id"]
-                self._update_observation(conn, event_id, event)
-                self._merge_into_event(conn, event_id, event)
+                self._update_observation(conn, event_id, event, now)
+                self._merge_into_event(conn, event_id, event, now)
                 return UpsertResult(self._get_event_with_sources(conn, event_id), "updated")
 
             match = self._find_duplicate(conn, event)
             if match:
                 event_id = match.id
-                self._insert_observation(conn, event_id, event)
-                self._merge_into_event(conn, event_id, event)
+                self._insert_observation(conn, event_id, event, now)
+                self._merge_into_event(conn, event_id, event, now)
                 return UpsertResult(self._get_event_with_sources(conn, event_id), "merged")
 
             row = conn.execute(
@@ -447,8 +505,8 @@ class Database:
                 INSERT INTO events (
                     title, description, start_time, end_time, venue_name, venue_address,
                     latitude, longitude, url, image_url, price, category, source_id,
-                    source_event_id, canonical_key, status, is_stale
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE)
+                    source_event_id, canonical_key, status, created_at, updated_at, is_stale
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE)
                 RETURNING id
                 """,
                 (
@@ -468,10 +526,12 @@ class Database:
                     event.source_event_id,
                     event.canonical_key,
                     event.status,
+                    now,
+                    now,
                 ),
             ).fetchone()
             event_id = row["id"]
-            self._insert_observation(conn, event_id, event)
+            self._insert_observation(conn, event_id, event, now)
             return UpsertResult(self._get_event_with_sources(conn, event_id), "created")
 
     def _find_duplicate(self, conn: sqlite3.Connection, event: Event) -> Event | None:
@@ -506,13 +566,15 @@ class Database:
                 return candidate
         return None
 
-    def _insert_observation(self, conn: sqlite3.Connection, event_id: int, event: Event) -> None:
+    def _insert_observation(
+        self, conn: sqlite3.Connection, event_id: int, event: Event, now: datetime
+    ) -> None:
         conn.execute(
             """
             INSERT INTO event_observations (
                 event_id, source_id, source_event_id, url, normalized_url,
-                title, start_time, venue_name, status, is_stale
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE)
+                title, start_time, venue_name, status, last_seen, is_stale
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE)
             """,
             (
                 event_id,
@@ -524,15 +586,18 @@ class Database:
                 event.start_time,
                 event.venue_name,
                 event.status,
+                now,
             ),
         )
 
-    def _update_observation(self, conn: sqlite3.Connection, event_id: int, event: Event) -> None:
+    def _update_observation(
+        self, conn: sqlite3.Connection, event_id: int, event: Event, now: datetime
+    ) -> None:
         conn.execute(
             """
             UPDATE event_observations
             SET event_id = ?, url = ?, normalized_url = ?, title = ?, start_time = ?,
-                venue_name = ?, status = ?, last_seen = CURRENT_TIMESTAMP, is_stale = FALSE
+                venue_name = ?, status = ?, last_seen = ?, is_stale = FALSE
             WHERE source_id = ? AND source_event_id = ?
             """,
             (
@@ -543,12 +608,15 @@ class Database:
                 event.start_time,
                 event.venue_name,
                 event.status,
+                now,
                 event.source_id,
                 event.source_event_id,
             ),
         )
 
-    def _merge_into_event(self, conn: sqlite3.Connection, event_id: int, incoming: Event) -> None:
+    def _merge_into_event(
+        self, conn: sqlite3.Connection, event_id: int, incoming: Event, now: datetime
+    ) -> None:
         existing = _row_to_event(
             conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
         )
@@ -581,7 +649,7 @@ class Database:
             UPDATE events
             SET description = ?, end_time = ?, venue_address = ?, latitude = ?, longitude = ?,
                 image_url = ?, price = ?, category = ?, status = ?,
-                updated_at = CURRENT_TIMESTAMP, is_stale = FALSE
+                updated_at = ?, is_stale = FALSE
             WHERE id = ?
             """,
             (
@@ -594,6 +662,7 @@ class Database:
                 price,
                 category,
                 status,
+                now,
                 event_id,
             ),
         )

@@ -72,9 +72,11 @@ class ScraperEngine:
 
     def _register_source(self, source_id: str, raw: dict) -> None:
         config = SourceConfig(
+            key=source_id,
             name=raw.get("name", source_id),
             url=raw.get("url", ""),
             parser=raw.get("parser", source_id),
+            priority=int(raw.get("priority", 0)),
             schedule=raw.get("schedule", "0 */2 * * *"),
             requires_js=raw.get("requires_js", False),
             enabled=raw.get("enabled", True),
@@ -85,7 +87,7 @@ class ScraperEngine:
             logger.error("No parser found for %s", source_id)
             return
         self.parsers[source_id] = parser
-        self.db.get_or_create_source(config.name)
+        self.db.get_or_create_source(config.key, config.name, config.priority)
         self.scheduler.add_job(
             self._run_scraper,
             trigger=CronTrigger.from_crontab(config.schedule),
@@ -133,7 +135,9 @@ class ScraperEngine:
             result.error = f"unknown source: {source_id}"
             return result
 
-        source = self.db.get_or_create_source(parser.config.name)
+        source = self.db.get_or_create_source(
+            parser.config.key, parser.config.name, parser.config.priority
+        )
         reference_time = datetime.now()
         try:
             observations = {}
