@@ -252,6 +252,35 @@ async def test_malformed_schedule_skips_only_that_source(tmp_path, caplog):
 
 
 @pytest.mark.asyncio
+async def test_broken_parser_import_skips_only_that_source(tmp_path, caplog):
+    sources = write_sources(
+        tmp_path / "sources.yaml",
+        broken={
+            "name": "Broken",
+            "url": "https://broken.example/",
+            "parser": "does_not_exist",
+            "schedule": "0 */2 * * *",
+        },
+        funcheap={
+            "name": "SF Funcheap",
+            "url": "https://sf.funcheap.com/",
+            "parser": "funcheap",
+            "schedule": "0 */2 * * *",
+        },
+    )
+    engine = StubEngine(db=Database(tmp_path / "engine.db"), sources_path=sources)
+
+    with caplog.at_level(logging.ERROR):
+        await engine.start()
+    try:
+        assert set(engine.parsers) == {"funcheap"}
+        assert set(engine.source_configs) == {"broken", "funcheap"}
+        assert "Parser module not found: does_not_exist" in caplog.text
+    finally:
+        await engine.stop()
+
+
+@pytest.mark.asyncio
 async def test_startup_rebuild_repairs_a_corrupted_event_row(tmp_path):
     sources = write_sources(
         tmp_path / "sources.yaml",
@@ -273,6 +302,36 @@ async def test_startup_rebuild_repairs_a_corrupted_event_row(tmp_path):
     restarted = StubEngine(db=Database(db_path), sources_path=sources)
     await restarted.start()
     try:
+        assert projected_titles(restarted.db) == {"Alpha Show 0", "Alpha Show 1"}
+    finally:
+        await restarted.stop()
+
+
+@pytest.mark.asyncio
+async def test_startup_rebuild_skips_when_all_sources_are_stale(tmp_path, caplog):
+    sources = write_sources(
+        tmp_path / "sources.yaml",
+        alpha={
+            "name": "Alpha",
+            "url": "https://alpha.example/",
+            "parser": "funcheap",
+            "schedule": "0 */2 * * *",
+        },
+    )
+    db_path = tmp_path / "engine.db"
+    engine = StubEngine(db=Database(db_path), sources_path=sources)
+    register(engine, "alpha", events_for("alpha", 2))
+    await engine._run_scraper("alpha")
+    source = engine.db.get_or_create_source("alpha")
+    gone_quiet = datetime.now() - timedelta(days=settings.stale_after_days + 3)
+    with engine.db.connection() as conn:
+        conn.execute("UPDATE sources SET last_success_at = ? WHERE id = ?", (gone_quiet, source.id))
+
+    restarted = StubEngine(db=Database(db_path), sources_path=sources)
+    with caplog.at_level(logging.WARNING):
+        await restarted.start()
+    try:
+        assert "all sources stale" in caplog.text
         assert projected_titles(restarted.db) == {"Alpha Show 0", "Alpha Show 1"}
     finally:
         await restarted.stop()

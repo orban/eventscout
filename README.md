@@ -17,16 +17,9 @@ Only listings whose source location resolves to San Francisco are retained. Sour
 
 ## Deduplication model
 
-`events` stores one canonical occurrence. `event_observations` stores each source's title, time, venue, URL, status, and freshness.
+`event_observations` is the source of truth: each source's full record, including its own description, price, and category. `events` holds a canonical projection recomputed from those observations after every successful scrape.
 
-Matching is conservative and uses:
-
-1. the same source event ID for refreshes;
-2. normalized URLs on the same date;
-3. an exact canonical key built from normalized title, local time, and venue;
-4. fuzzy title and venue matching within a 90-minute window.
-
-Separate showtimes remain separate. Conflicting venue claims remain separate rather than being force-merged. Every canonical event exposes its backing source links. Explicit cancellation and postponement markers are preserved; inactive events are excluded from default list and calendar queries.
+Projection clusters observations with greedy, fuzzy title and venue matching in a tight time window; two observations from the same source never merge into one cluster, so separate showtimes and conflicting venue claims stay separate. Within a cluster, each field is resolved by source priority (ranked in `sources.yaml`), with freshness breaking ties between sources of equal rank. Status resolves worst-wins, so a live cancellation from any one source overrides a scheduled claim from another. Cancelled and postponed events stay listed with a status badge until their date passes rather than disappearing. Because projection only runs after a successful scrape, a failed or partial run never changes what's shown.
 
 ## Quick start
 
@@ -69,7 +62,7 @@ eventscout --web-only [--host HOST] [--port PORT]
 eventscout --debug
 ```
 
-`--scrape-now` returns structured JSON with fetched page, parsed, created, merged, updated, rejected, and error counts for each source. It exits nonzero if any source fails.
+`--scrape-now` returns structured JSON with fetched_pages, parsed, observed, projected, rejected, and error counts for each source. It exits nonzero if any source fails.
 
 ## API
 

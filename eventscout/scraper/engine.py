@@ -12,7 +12,7 @@ from weakref import WeakKeyDictionary
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
-from eventscout.config import load_sources
+from eventscout.config import load_sources, settings
 from eventscout.database import Database, Source
 from eventscout.projection import project
 from eventscout.scraper.browser import BrowserManager, fetch_html
@@ -116,9 +116,36 @@ class ScraperEngine:
         if not self.source_configs:
             logger.warning("No sources loaded; skipping startup projection rebuild")
             return
+        if self._all_enabled_sources_stale():
+            logger.warning(
+                "all sources stale — serving existing projection until next successful scrape"
+            )
+            return
         async with projection_lock():
             events = self.db.rebuild_projection(self.source_configs.values())
         logger.info("Startup rebuild projected %d events", events)
+
+    def _all_enabled_sources_stale(self) -> bool:
+        """True only once every enabled source has a *recorded* last_success_at older
+        than the TTL. A source that has never recorded a success (NULL) counts as fresh,
+        matching the projection's own staleness rule, so a fresh database always rebuilds.
+
+        Without this, an app down longer than stale_after_days would come back to a
+        rebuild that excludes every observation as stale and deletes all events, rather
+        than leaving the last-known-good projection in place until a source recovers.
+        """
+        enabled_keys = {key for key, config in self.source_configs.items() if config.enabled}
+        if not enabled_keys:
+            return False
+        stale_cutoff = datetime.now() - timedelta(days=settings.stale_after_days)
+        sources_by_key = {source.key: source for source in self.db.get_all_sources()}
+        for key in enabled_keys:
+            source = sources_by_key.get(key)
+            if source is None or source.last_success_at is None:
+                return False
+            if source.last_success_at >= stale_cutoff:
+                return False
+        return True
 
     def _register_source(self, config: SourceConfig) -> None:
         """A source that cannot be registered is skipped; the others still start."""

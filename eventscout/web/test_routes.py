@@ -138,7 +138,9 @@ async def test_event_results_paginate_in_exact_fifty_event_pages(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("term", ["don't", "rock-n-roll", "(rock", '"quoted"', '"', "*"])
+@pytest.mark.parametrize(
+    "term", ["don't", "rock-n-roll", "(rock", '"quoted"', '"', "*", "a\x00b", "\x00"]
+)
 async def test_search_terms_that_are_fts_syntax_do_not_crash_the_listing(tmp_path, term):
     db = Database(tmp_path / "events.db")
     seed(
@@ -225,6 +227,14 @@ async def test_index_header_count_matches_the_listed_events(tmp_path):
                 venue_name="Third Venue",
                 status="cancelled",
             ),
+            # Projected and stored, but behind the default "upcoming" filter: the header
+            # count has to drop it exactly as the listing does.
+            observation(
+                "past-1",
+                title="Last Week Gig",
+                start_time=datetime.now() - timedelta(days=3),
+                venue_name="Old Hall",
+            ),
         ],
     )
     app, transport = client_for(db)
@@ -233,9 +243,11 @@ async def test_index_header_count_matches_the_listed_events(tmp_path):
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             home = await client.get("/")
 
+    assert db.get_event_count() == 4
     soup = BeautifulSoup(home.text, "html.parser")
     listed = soup.select("article")
     assert len(listed) == 3
+    assert "Last Week Gig" not in home.text
     assert soup.select_one("strong.display-face").get_text(strip=True) == str(len(listed))
 
 
@@ -271,6 +283,43 @@ async def test_all_day_event_renders_all_day_and_flags_the_calendar_feed(tmp_pat
     )
     assert "All day" in detail.text
     assert feed.json()[0]["allDay"] is True
+
+
+@pytest.mark.asyncio
+async def test_an_all_day_event_stays_listed_after_its_midnight_start(tmp_path):
+    db = Database(tmp_path / "events.db")
+    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    seed(
+        db,
+        [
+            observation(
+                "all-day-today",
+                title="Street Fair Today",
+                start_time=today,
+                is_all_day=True,
+            ),
+            # Control: same instant, but a timed event, so the day is genuinely over for it.
+            observation(
+                "timed-at-midnight",
+                title="Midnight Timed Set",
+                start_time=today,
+                venue_name="Morning Hall",
+            ),
+        ],
+    )
+    app, transport = client_for(db)
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            # The default "upcoming" filter starts at the current time of day, which is
+            # past midnight for every run but one.
+            home = await client.get("/")
+
+    assert "Street Fair Today" in home.text
+    assert "Midnight Timed Set" not in home.text
+    soup = BeautifulSoup(home.text, "html.parser")
+    listed = soup.select("article")
+    assert soup.select_one("strong.display-face").get_text(strip=True) == str(len(listed))
 
 
 @pytest.mark.asyncio

@@ -81,7 +81,7 @@ async def index(
     events = results[:PAGE_SIZE]
     has_next = len(results) > PAGE_SIZE
     categories = db.get_categories()
-    total_count = db.get_event_count()
+    total_count = db.get_event_count(filters.start_date)
 
     return templates.TemplateResponse(
         request=request,
