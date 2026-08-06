@@ -131,6 +131,16 @@ Examples:
         action="store_true",
         help="Print canonical/source/deduplication counts and exit",
     )
+    parser.add_argument(
+        "--export-static",
+        metavar="DIR",
+        help="Render the site into DIR as static files and exit",
+    )
+    parser.add_argument(
+        "--base-path",
+        default="/",
+        help="URL prefix the static export is served under (with --export-static)",
+    )
 
     args = parser.parse_args()
     setup_logging(args.debug)
@@ -156,6 +166,15 @@ Examples:
             for source in db.get_all_sources()
         ]
         print(json.dumps(payload, indent=2))
+        return
+
+    if args.export_static:
+        from pathlib import Path
+
+        from eventscout.export import export_static
+
+        summary = export_static(Path(args.export_static), base_path=args.base_path)
+        print(json.dumps(summary, indent=2))
         return
 
     if args.scrape_now:
