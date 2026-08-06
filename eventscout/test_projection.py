@@ -1,9 +1,12 @@
+import logging
 import sqlite3
 from datetime import datetime, timedelta
 from random import Random
 
+import pytest
+
 from eventscout.database import Database, Event, EventFilters
-from eventscout.projection import ProjectionSource, events_match
+from eventscout.projection import ProjectionSource, events_match, project
 
 NOW = datetime(2026, 8, 6, 9, 0)
 
@@ -205,6 +208,128 @@ def test_a_bridging_source_cannot_merge_two_observations_of_one_source(tmp_path)
     assert sorted(event.source_count for event in events) == [1, 2]
 
 
+def test_the_same_title_at_two_venues_stays_two_events(tmp_path):
+    db = Database(tmp_path / "events.db")
+    alpha = add_source(db, "alpha", 1)
+    beta = add_source(db, "beta", 2)
+    observe(
+        db,
+        alpha,
+        [
+            observation(
+                alpha,
+                "one",
+                title="Open Mic Night",
+                start_time=datetime(2026, 8, 12, 19, 0),
+                venue_name="The Knockout",
+            )
+        ],
+    )
+    observe(
+        db,
+        beta,
+        [
+            observation(
+                beta,
+                "two",
+                title="Open Mic Night",
+                start_time=datetime(2026, 8, 12, 19, 0),
+                venue_name="Madrone Art Bar",
+            )
+        ],
+    )
+
+    db.rebuild_projection(configs(alpha, beta), now=NOW)
+
+    assert len(projected(db)) == 2
+
+
+def test_two_showtimes_of_one_run_stay_two_events(tmp_path):
+    db = Database(tmp_path / "events.db")
+    alpha = add_source(db, "alpha", 1)
+    beta = add_source(db, "beta", 2)
+    for source, source_event_id, hour in [(alpha, "early", 19), (beta, "late", 21)]:
+        observe(
+            db,
+            source,
+            [
+                observation(
+                    source,
+                    source_event_id,
+                    title="Kiasmos - II Reworked",
+                    start_time=datetime(2026, 8, 12, hour, 30),
+                    venue_name="Envelop at The Midway",
+                )
+            ],
+        )
+
+    db.rebuild_projection(configs(alpha, beta), now=NOW)
+
+    assert len(projected(db)) == 2
+
+
+def test_the_source_filter_matches_every_source_backing_a_merged_event(tmp_path):
+    db = Database(tmp_path / "events.db")
+    first = add_source(db, "first", 1)
+    second = add_source(db, "second", 2)
+    for source in (first, second):
+        observe(
+            db,
+            source,
+            [
+                observation(
+                    source,
+                    "shared",
+                    title="Shared Event",
+                    start_time=datetime(2026, 8, 12, 20, 0),
+                    venue_name="The Venue",
+                )
+            ],
+        )
+
+    db.rebuild_projection(configs(first, second), now=NOW)
+
+    # The merged row's own source_id is the anchor's; filtering on the other source has to
+    # go through provenance to find it.
+    events = db.get_events(EventFilters(source_id=second.id))
+    assert len(events) == 1
+    assert events[0].source_count == 2
+
+
+def test_a_rescrape_with_changed_fields_updates_the_canonical_row(tmp_path):
+    db = Database(tmp_path / "events.db")
+    source = add_source(db, "alpha", 1)
+    observe(
+        db,
+        source,
+        [observation(source, "one", title="Kiasmos Live", start_time=datetime(2026, 8, 12, 20, 0))],
+    )
+    db.rebuild_projection(configs(source), now=NOW)
+    original_id = projected(db)[0].id
+
+    observe(
+        db,
+        source,
+        [
+            observation(
+                source,
+                "one",
+                title="Kiasmos Live (Rescheduled)",
+                start_time=datetime(2026, 8, 12, 21, 30),
+                description="Doors at nine.",
+            )
+        ],
+        now=NOW + timedelta(hours=1),
+    )
+    db.rebuild_projection(configs(source), now=NOW + timedelta(hours=1))
+
+    updated = projected(db)[0]
+    assert updated.id == original_id
+    assert updated.title == "Kiasmos Live (Rescheduled)"
+    assert updated.start_time == datetime(2026, 8, 12, 21, 30)
+    assert updated.description == "Doors at nine."
+
+
 def test_the_higher_priority_source_wins_each_conflicting_field(tmp_path):
     db = Database(tmp_path / "events.db")
     trusted = add_source(db, "trusted", 1)
@@ -336,6 +461,10 @@ def test_a_live_cancellation_outranks_a_higher_priority_scheduled_observation(tm
     events = projected(db)
     assert len(events) == 1
     assert events[0].status == "cancelled"
+    assert {item.status for item in db.get_event_sources(events[0].id)} == {
+        "scheduled",
+        "cancelled",
+    }
 
 
 def test_a_retired_source_contributes_nothing_until_it_is_restored(tmp_path):
@@ -616,6 +745,37 @@ def test_a_desynced_legacy_search_index_survives_the_first_projection(tmp_path):
     db.rebuild_projection([], now=NOW)
 
     assert projected(db) == []
+
+
+def test_a_cluster_resolve_failure_logs_its_observation_and_source_context(tmp_path, caplog):
+    db = Database(tmp_path / "events.db")
+    source = add_source(db, "alpha", 1)
+    observe(
+        db,
+        source,
+        [observation(source, "one", title="Kiasmos Live", start_time=datetime(2026, 8, 12, 20, 0))],
+    )
+    observation_id = stored_observations(db)[(source.id, "one")]["id"]
+
+    with db.connection(immediate=True) as conn:
+        conn.execute(
+            "UPDATE event_observations SET start_time = 'not-a-date' WHERE source_event_id = 'one'"
+        )
+
+    # A bare connection (no PARSE_DECLTYPES) mirrors what reaches parse_datetime: through
+    # db.connection(), sqlite3's own DATETIME converter would already have raised while
+    # reading the row, before projection ever sees it.
+    raw_conn = sqlite3.connect(db.db_path)
+    raw_conn.row_factory = sqlite3.Row
+    try:
+        with caplog.at_level(logging.ERROR), pytest.raises(ValueError):
+            project(raw_conn, configs(source), NOW)
+    finally:
+        raw_conn.close()
+
+    assert str(observation_id) in caplog.text
+    assert str(source.id) in caplog.text
+    assert "Kiasmos Live" in caplog.text
 
 
 def test_projecting_twice_writes_nothing_the_second_time(tmp_path):

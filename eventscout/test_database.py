@@ -3,7 +3,11 @@ from datetime import datetime
 
 import pytest
 
-from eventscout.database import Database, Event, EventFilters
+from eventscout import database
+from eventscout.database import Database, Event
+from eventscout.projection import ProjectionSource
+
+NOW = datetime(2026, 8, 6, 9, 0)
 
 
 def make_event(
@@ -40,6 +44,20 @@ def observations(db: Database, source_id: int) -> dict[str, sqlite3.Row]:
             "SELECT * FROM event_observations WHERE source_id = ?", (source_id,)
         ).fetchall()
     return {row["source_event_id"]: row for row in rows}
+
+
+def observe(db: Database, source, events: list[Event], now: datetime = NOW) -> None:
+    """Seed the way the scraper does: replace the source's set inside one transaction."""
+    with db.connection(immediate=True) as conn:
+        db.record_source_run(conn, source.id, success=True, events_found=len(events), now=now)
+        db.replace_source_observations(conn, source.id, events, now=now)
+
+
+def project_all(db: Database, *sources, now: datetime = NOW) -> int:
+    configs = [
+        ProjectionSource(key=source.key, priority=source.priority or 1) for source in sources
+    ]
+    return db.rebuild_projection(configs, now=now)
 
 
 def write_legacy_database(path) -> None:
@@ -123,6 +141,61 @@ def write_legacy_database(path) -> None:
     legacy.close()
 
 
+def add_legacy_events(path, count: int) -> None:
+    """Populate the legacy fixture with more paired event/observation rows.
+
+    Deliberately distinct per row — own day, title and venue — so the projection has no
+    reason to cluster any of them together and the counts stay comparable.
+    """
+    legacy = sqlite3.connect(path)
+    for index in range(count):
+        identifier = f"funcheap-extra-{index}"
+        title = f"Legacy Show {index:02d}"
+        venue = f"Venue {index}"
+        url = f"https://funcheap.com/{identifier}"
+        start = datetime(2026, 8, 11 + index, 19, 0).isoformat(" ")
+        row = legacy.execute(
+            """
+            INSERT INTO events (
+                title, description, start_time, venue_name, venue_address, url,
+                price, category, source_id, source_event_id
+            ) VALUES (?, ?, ?, ?, ?, ?, 'Free', 'Music', 1, ?)
+            """,
+            (title, f"Description {index}", start, venue, f"{index} Market St", url, identifier),
+        )
+        legacy.execute(
+            """
+            INSERT INTO event_observations (
+                event_id, source_id, source_event_id, url, normalized_url,
+                title, start_time, venue_name
+            ) VALUES (?, 1, ?, ?, ?, ?, ?, ?)
+            """,
+            (row.lastrowid, identifier, url, url, title, start, venue),
+        )
+    legacy.commit()
+    legacy.close()
+
+
+def legacy_stats(path) -> dict[str, int]:
+    """`get_deduplication_stats` for a database `Database` has not migrated yet.
+
+    Opening one through `Database` would migrate it, so the pre-migration baseline has to
+    be read directly — on the same predicates the real accessors use.
+    """
+    legacy = sqlite3.connect(path)
+    legacy.row_factory = sqlite3.Row
+    events = legacy.execute("SELECT COUNT(*) AS count FROM events").fetchone()["count"]
+    observed = legacy.execute(
+        "SELECT COUNT(*) AS count FROM event_observations WHERE event_id IS NOT NULL"
+    ).fetchone()["count"]
+    legacy.close()
+    return {
+        "canonical_events": events,
+        "source_observations": observed,
+        "duplicates_collapsed": max(0, observed - events),
+    }
+
+
 def test_connections_run_in_wal_mode(tmp_path):
     db = Database(tmp_path / "events.db")
 
@@ -145,6 +218,37 @@ def test_two_connections_write_while_a_reader_holds_a_snapshot(tmp_path):
         assert reader.execute("SELECT COUNT(*) AS count FROM sources").fetchone()["count"] == 0
 
     assert {source.key for source in db.get_all_sources()} == {"one", "two"}
+
+
+def test_a_connection_blocked_out_of_its_write_lock_closes_instead_of_leaking(
+    tmp_path, monkeypatch
+):
+    db = Database(tmp_path / "events.db")
+    opened: list[sqlite3.Connection] = []
+    real_connect = sqlite3.connect
+
+    def recording_connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(database.sqlite3, "connect", recording_connect)
+
+    with db.connection(immediate=True) as holder:
+        holder.execute("INSERT INTO sources (key, name) VALUES ('holder', 'Holder')")
+        # Long enough to open, too short to outwait the holder's lock.
+        monkeypatch.setattr(database, "BUSY_TIMEOUT_MS", 20)
+        with pytest.raises(sqlite3.OperationalError):
+            with db.connection(immediate=True) as blocked:
+                blocked.execute("INSERT INTO sources (key, name) VALUES ('blocked', 'Blocked')")
+
+    with pytest.raises(sqlite3.ProgrammingError):
+        opened[-1].execute("SELECT 1")
+
+    monkeypatch.setattr(database, "BUSY_TIMEOUT_MS", 5000)
+    with db.connection(immediate=True) as conn:
+        conn.execute("INSERT INTO sources (key, name) VALUES ('after', 'After')")
+    assert {source.key for source in db.get_all_sources()} == {"holder", "after"}
 
 
 def test_a_renamed_source_keeps_its_row_when_the_key_is_unchanged(tmp_path):
@@ -215,9 +319,9 @@ def test_a_failed_run_leaves_the_last_success_and_count_untouched(tmp_path):
 def test_observation_last_seen_uses_the_passed_time(tmp_path):
     db = Database(tmp_path / "events.db")
     source = db.get_or_create_source("funcheap", "SF Funcheap")
-    event = make_event(
+    show = make_event(
         title="A Show",
-        start_time=datetime(2026, 8, 4, 20, 0),
+        start_time=datetime(2026, 8, 12, 20, 0),
         venue_name="The Venue",
         source_id=source.id,
         source_event_id="stable-id",
@@ -226,212 +330,16 @@ def test_observation_last_seen_uses_the_passed_time(tmp_path):
     inserted_at = datetime(2026, 8, 1, 8, 15)
     refreshed_at = datetime(2026, 8, 2, 8, 15)
 
-    result = db.upsert_event_with_result(event, now=inserted_at)
-    assert db.get_event_sources(result.event.id)[0].last_seen == inserted_at
+    observe(db, source, [show], now=inserted_at)
+    assert observations(db, source.id)["stable-id"]["last_seen"] == inserted_at
 
-    db.upsert_event_with_result(event, now=refreshed_at)
-    assert db.get_event_sources(result.event.id)[0].last_seen == refreshed_at
-
-
-def test_cross_source_duplicates_merge_and_keep_provenance(tmp_path):
-    db = Database(tmp_path / "events.db")
-    first_source = db.get_or_create_source("SF Station")
-    second_source = db.get_or_create_source("DoTheBay")
-
-    first = make_event(
-        title="Charles Wesley Godwin",
-        start_time=datetime(2026, 8, 4, 20, 0),
-        venue_name="The Regency Ballroom",
-        source_id=first_source.id,
-        source_event_id="sfstation-1",
-        url="https://www.sfstation.com/charles-wesley-godwin-e1",
-    )
-    second = make_event(
-        title="Charles Wesley Godwin!",
-        start_time=datetime(2026, 8, 4, 20, 0),
-        venue_name="Regency Ballroom",
-        source_id=second_source.id,
-        source_event_id="dothebay-1",
-        url="https://dothebay.com/events/2026/8/4/charles-wesley-godwin-tickets",
-        description="A complete event description from the second source.",
-    )
-
-    first_result = db.upsert_event_with_result(first)
-    second_result = db.upsert_event_with_result(second)
-
-    assert first_result.status == "created"
-    assert second_result.status == "merged"
-    assert second_result.event.id == first_result.event.id
-    assert db.get_event_count() == 1
-    assert second_result.event.description == second.description
-    assert {item.source_name for item in db.get_event_sources(first_result.event.id)} == {
-        "SF Station",
-        "DoTheBay",
-    }
-
-
-def test_same_title_at_different_venues_is_not_merged(tmp_path):
-    db = Database(tmp_path / "events.db")
-    source = db.get_or_create_source("Test")
-    other = db.get_or_create_source("Other")
-
-    db.upsert_event_with_result(
-        make_event(
-            title="Open Mic Night",
-            start_time=datetime(2026, 8, 4, 19, 0),
-            venue_name="The Knockout",
-            source_id=source.id,
-            source_event_id="one",
-            url="https://example.com/one",
-        )
-    )
-    result = db.upsert_event_with_result(
-        make_event(
-            title="Open Mic Night",
-            start_time=datetime(2026, 8, 4, 19, 0),
-            venue_name="Madrone Art Bar",
-            source_id=other.id,
-            source_event_id="two",
-            url="https://example.com/two",
-        )
-    )
-
-    assert result.status == "created"
-    assert db.get_event_count() == 2
-
-
-def test_separate_showtimes_are_not_merged(tmp_path):
-    db = Database(tmp_path / "events.db")
-    source = db.get_or_create_source("Source A")
-    other = db.get_or_create_source("Source B")
-
-    for source_row, event_id, hour in [(source, "early", 19), (other, "late", 21)]:
-        db.upsert_event_with_result(
-            make_event(
-                title="Kiasmos - II Reworked",
-                start_time=datetime(2026, 8, 4, hour, 30),
-                venue_name="Envelop at The Midway",
-                source_id=source_row.id,
-                source_event_id=event_id,
-                url=f"https://example.com/{event_id}",
-            )
-        )
-
-    assert db.get_event_count() == 2
-
-
-def test_source_filter_uses_all_provenance_not_only_primary_source(tmp_path):
-    db = Database(tmp_path / "events.db")
-    first_source = db.get_or_create_source("First")
-    second_source = db.get_or_create_source("Second")
-    event = make_event(
-        title="Shared Event",
-        start_time=datetime(2026, 8, 4, 20, 0),
-        venue_name="The Venue",
-        source_id=first_source.id,
-        source_event_id="first",
-        url="https://first.example/event",
-    )
-    db.upsert_event_with_result(event)
-    event.source_id = second_source.id
-    event.source_event_id = "second"
-    event.url = "https://second.example/event"
-    db.upsert_event_with_result(event)
-
-    events = db.get_events(EventFilters(source_id=second_source.id))
-
-    assert len(events) == 1
-    assert events[0].source_count == 2
-
-
-def test_event_only_becomes_stale_after_all_observations_are_stale(tmp_path):
-    db = Database(tmp_path / "events.db")
-    first_source = db.get_or_create_source("First")
-    second_source = db.get_or_create_source("Second")
-    event = make_event(
-        title="Shared Event",
-        start_time=datetime(2026, 8, 4, 20, 0),
-        venue_name="The Venue",
-        source_id=first_source.id,
-        source_event_id="first",
-        url="https://first.example/event",
-    )
-    db.upsert_event_with_result(event)
-    event.source_id = second_source.id
-    event.source_event_id = "second"
-    event.url = "https://second.example/event"
-    db.upsert_event_with_result(event)
-
-    db.mark_source_events_stale(first_source.id)
-    assert db.get_event_count() == 1
-
-    db.mark_source_events_stale(second_source.id)
-    assert db.get_event_count() == 0
-
-
-def test_refresh_is_idempotent_and_updates_the_observation(tmp_path):
-    db = Database(tmp_path / "events.db")
-    source = db.get_or_create_source("Source")
-    event = make_event(
-        title="A Show",
-        start_time=datetime(2026, 8, 4, 20, 0),
-        venue_name="The Venue",
-        source_id=source.id,
-        source_event_id="stable-id",
-        url="https://source.example/show",
-    )
-
-    first = db.upsert_event_with_result(event)
-    event.description = "Now with details"
-    second = db.upsert_event_with_result(event)
-
-    assert first.status == "created"
-    assert second.status == "updated"
-    assert db.get_event_count() == 1
-    assert db.get_observation_count() == 1
-    assert second.event.description == "Now with details"
-
-
-def test_cancelled_observation_keeps_canonical_event_listed(tmp_path):
-    db = Database(tmp_path / "events.db")
-    first_source = db.get_or_create_source("First")
-    second_source = db.get_or_create_source("Second")
-    event = make_event(
-        title="ZAYN",
-        start_time=datetime(2026, 8, 28, 20, 0),
-        venue_name="Chase Center",
-        source_id=first_source.id,
-        source_event_id="scheduled",
-        url="https://first.example/zayn",
-    )
-    db.upsert_event_with_result(event)
-    cancellation = make_event(
-        title="ZAYN - cancelled",
-        start_time=event.start_time,
-        venue_name=event.venue_name,
-        source_id=second_source.id,
-        source_event_id="cancelled",
-        url="https://second.example/zayn",
-        status="cancelled",
-    )
-
-    result = db.upsert_event_with_result(cancellation)
-
-    assert result.status == "merged"
-    assert result.event.status == "cancelled"
-    assert db.get_event_count() == 1
-    listed = db.get_events()
-    assert [item.status for item in listed] == ["cancelled"]
-    assert {item.status for item in db.get_event_sources(result.event.id)} == {
-        "scheduled",
-        "cancelled",
-    }
+    observe(db, source, [show], now=refreshed_at)
+    assert observations(db, source.id)["stable-id"]["last_seen"] == refreshed_at
 
 
 def test_replacing_a_source_set_drops_omitted_upcoming_observations_and_keeps_past_ones(tmp_path):
     db = Database(tmp_path / "events.db")
     source = db.get_or_create_source("funcheap", "SF Funcheap")
-    now = datetime(2026, 8, 6, 9, 0)
     first_run = [
         make_event(
             title="Last Week's Show",
@@ -451,10 +359,8 @@ def test_replacing_a_source_set_drops_omitted_upcoming_observations_and_keeps_pa
         ),
     ]
 
-    with db.connection() as conn:
-        db.replace_source_observations(conn, source.id, first_run, now=now)
-    with db.connection() as conn:
-        db.replace_source_observations(conn, source.id, [], now=now)
+    observe(db, source, first_run)
+    observe(db, source, [])
 
     assert set(observations(db, source.id)) == {"past"}
 
@@ -462,7 +368,6 @@ def test_replacing_a_source_set_drops_omitted_upcoming_observations_and_keeps_pa
 def test_a_multi_day_event_stays_replaceable_until_its_end_time_passes(tmp_path):
     db = Database(tmp_path / "events.db")
     source = db.get_or_create_source("funcheap", "SF Funcheap")
-    now = datetime(2026, 8, 6, 9, 0)
     festival = make_event(
         title="Outside Lands",
         start_time=datetime(2026, 8, 4, 12, 0),
@@ -473,10 +378,8 @@ def test_a_multi_day_event_stays_replaceable_until_its_end_time_passes(tmp_path)
         url="https://funcheap.com/festival",
     )
 
-    with db.connection() as conn:
-        db.replace_source_observations(conn, source.id, [festival], now=now)
-    with db.connection() as conn:
-        db.replace_source_observations(conn, source.id, [], now=now)
+    observe(db, source, [festival])
+    observe(db, source, [])
 
     assert observations(db, source.id) == {}
 
@@ -484,7 +387,6 @@ def test_a_multi_day_event_stays_replaceable_until_its_end_time_passes(tmp_path)
 def test_a_replace_inside_a_failed_transaction_leaves_the_previous_set_intact(tmp_path):
     db = Database(tmp_path / "events.db")
     source = db.get_or_create_source("funcheap", "SF Funcheap")
-    now = datetime(2026, 8, 6, 9, 0)
     original = make_event(
         title="Original Show",
         start_time=datetime(2026, 8, 12, 20, 0),
@@ -502,12 +404,11 @@ def test_a_replace_inside_a_failed_transaction_leaves_the_previous_set_intact(tm
         url="https://funcheap.com/replacement",
     )
 
-    with db.connection(immediate=True) as conn:
-        db.replace_source_observations(conn, source.id, [original], now=now)
+    observe(db, source, [original])
 
     with pytest.raises(RuntimeError):
         with db.connection(immediate=True) as conn:
-            db.replace_source_observations(conn, source.id, [replacement], now=now)
+            db.replace_source_observations(conn, source.id, [replacement], now=NOW)
             raise RuntimeError("the projection blew up")
 
     assert set(observations(db, source.id)) == {"original"}
@@ -540,22 +441,20 @@ def test_an_observation_inserts_without_an_event_row(tmp_path):
     db = Database(tmp_path / "events.db")
     source = db.get_or_create_source("funcheap", "SF Funcheap")
 
-    with db.connection() as conn:
-        db.replace_source_observations(
-            conn,
-            source.id,
-            [
-                make_event(
-                    title="Unprojected Show",
-                    start_time=datetime(2026, 8, 12, 20, 0),
-                    venue_name="The Venue",
-                    source_id=source.id,
-                    source_event_id="unprojected",
-                    url="https://funcheap.com/unprojected",
-                )
-            ],
-            now=datetime(2026, 8, 6, 9, 0),
-        )
+    observe(
+        db,
+        source,
+        [
+            make_event(
+                title="Unprojected Show",
+                start_time=datetime(2026, 8, 12, 20, 0),
+                venue_name="The Venue",
+                source_id=source.id,
+                source_event_id="unprojected",
+                url="https://funcheap.com/unprojected",
+            )
+        ],
+    )
 
     assert observations(db, source.id)["unprojected"]["event_id"] is None
     assert db.get_event_count() == 0
@@ -574,6 +473,59 @@ def test_the_backfill_copies_event_fields_onto_observations_that_lack_them(tmp_p
     assert backfilled["venue_address"] == "123 Mission St"
 
 
+def test_a_legacy_database_opens_on_a_sqlite_too_old_to_drop_a_column(tmp_path, monkeypatch):
+    path = tmp_path / "events.db"
+    write_legacy_database(path)
+    monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 34, 0))
+
+    db = Database(path)
+    reopened = Database(path)
+
+    with reopened.connection() as conn:
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(events)").fetchall()}
+    assert "is_stale" in columns
+    assert "canonical_key" in columns
+    assert set(observations(db, 1)) == {"funcheap-1"}
+
+
+def test_reopening_a_database_leaves_a_sources_own_missing_fields_missing(tmp_path):
+    path = tmp_path / "events.db"
+    db = Database(path)
+    funcheap = db.get_or_create_source("funcheap", "SF Funcheap", priority=1)
+    dothebay = db.get_or_create_source("dothebay", "DoTheBay", priority=2)
+    start = datetime(2026, 8, 12, 20, 0)
+    detailed = make_event(
+        title="Warehouse Party",
+        start_time=start,
+        venue_name="The Warehouse",
+        source_id=funcheap.id,
+        source_event_id="funcheap-1",
+        url="https://funcheap.com/warehouse-party",
+        description="The long description from the source page",
+    )
+    bare = make_event(
+        title="Warehouse Party",
+        start_time=start,
+        venue_name="The Warehouse",
+        source_id=dothebay.id,
+        source_event_id="dothebay-1",
+        url="https://dothebay.com/warehouse-party",
+    )
+
+    observe(db, funcheap, [detailed])
+    observe(db, dothebay, [bare])
+    project_all(db, funcheap, dothebay)
+
+    canonical = db.get_events()
+    assert len(canonical) == 1
+    assert canonical[0].description == "The long description from the source page"
+    assert observations(db, dothebay.id)["dothebay-1"]["event_id"] == canonical[0].id
+
+    reopened = Database(path)
+
+    assert observations(reopened, dothebay.id)["dothebay-1"]["description"] is None
+
+
 def test_rerunning_the_backfill_leaves_observations_unchanged(tmp_path):
     path = tmp_path / "events.db"
     write_legacy_database(path)
@@ -584,9 +536,24 @@ def test_rerunning_the_backfill_leaves_observations_unchanged(tmp_path):
     assert second == first
 
 
+def test_a_backfilled_legacy_database_projects_without_losing_its_fields(tmp_path):
+    path = tmp_path / "events.db"
+    write_legacy_database(path)
+    db = Database(path)
+    source = db.get_or_create_source("funcheap", "SF Funcheap", priority=1)
+    db.update_source_stats(source.id, success=True, events_found=1, now=NOW)
+
+    project_all(db, source)
+
+    projected = db.get_events()
+    assert [event.title for event in projected] == ["Warehouse Party"]
+    assert projected[0].description == "The long description from the source page"
+    assert projected[0].price == "Free"
+
+
 def test_all_day_flags_round_trip_through_observations_and_events(tmp_path):
     db = Database(tmp_path / "events.db")
-    source = db.get_or_create_source("funcheap", "SF Funcheap")
+    source = db.get_or_create_source("funcheap", "SF Funcheap", priority=1)
     all_day = make_event(
         title="Street Fair",
         start_time=datetime(2026, 8, 12, 0, 0),
@@ -597,10 +564,63 @@ def test_all_day_flags_round_trip_through_observations_and_events(tmp_path):
         is_all_day=True,
     )
 
-    with db.connection() as conn:
-        db.replace_source_observations(conn, source.id, [all_day], now=datetime(2026, 8, 6, 9, 0))
-    stored = db.upsert_event(all_day)
+    observe(db, source, [all_day])
+    project_all(db, source)
 
     assert observations(db, source.id)["street-fair"]["is_all_day"]
+    stored = db.get_events()[0]
+    assert stored.is_all_day
     assert db.get_event_by_id(stored.id).is_all_day
-    assert not db.get_event_by_id(stored.id).is_stale
+
+
+def test_migrating_and_projecting_a_legacy_database_keeps_its_event_counts(tmp_path):
+    path = tmp_path / "events.db"
+    write_legacy_database(path)
+    add_legacy_events(path, count=8)
+    before = legacy_stats(path)
+
+    db = Database(path)
+    source = db.get_or_create_source("funcheap", "SF Funcheap", priority=1)
+    db.update_source_stats(
+        source.id, success=True, events_found=before["canonical_events"], now=NOW
+    )
+    project_all(db, source)
+    after = db.get_deduplication_stats()
+
+    print(f"legacy {before} -> migrated and projected {after}")
+    for metric in ("canonical_events", "source_observations"):
+        drift = abs(after[metric] - before[metric])
+        assert drift <= before[metric] * 0.1, (
+            f"{metric} drifted {before[metric]} -> {after[metric]}"
+        )
+
+
+def test_all_day_events_stay_listed_for_the_rest_of_their_day(tmp_path):
+    db = Database(tmp_path / "events.db")
+    source = db.get_or_create_source("funcheap", "SF Funcheap", priority=1)
+    midnight = NOW.replace(hour=0, minute=0)
+    all_day = make_event(
+        title="Street Fair",
+        start_time=midnight,
+        venue_name="Valencia Street",
+        source_id=source.id,
+        source_event_id="street-fair",
+        url="https://funcheap.com/street-fair",
+        is_all_day=True,
+    )
+    timed = make_event(
+        title="Morning Set",
+        start_time=NOW.replace(hour=8),
+        venue_name="The Venue",
+        source_id=source.id,
+        source_event_id="morning-set",
+        url="https://funcheap.com/morning-set",
+    )
+
+    observe(db, source, [all_day, timed])
+    project_all(db, source)
+
+    this_afternoon = NOW.replace(hour=14)
+    listed = db.get_events(database.EventFilters(start_date=this_afternoon))
+    assert [event.title for event in listed] == ["Street Fair"]
+    assert db.get_event_count(this_afternoon) == 1

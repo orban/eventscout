@@ -17,7 +17,11 @@ from eventscout.config import settings
 logger = logging.getLogger(__name__)
 
 MATCH_WINDOW_SECONDS = 90 * 60
-STATUS_RANK = {"scheduled": 0, "postponed": 1, "cancelled": 2}
+
+STATUS_SCHEDULED = "scheduled"
+STATUS_POSTPONED = "postponed"
+STATUS_CANCELLED = "cancelled"
+STATUS_RANK = {STATUS_SCHEDULED: 0, STATUS_POSTPONED: 1, STATUS_CANCELLED: 2}
 
 TRACKING_QUERY_KEYS = {
     "fbclid",
@@ -69,18 +73,30 @@ RESOLVED_FIELDS = (
 class Occurrence(Protocol):
     """What matching needs from a record; satisfied by both `Event` and `Observation`."""
 
-    title: str
-    start_time: datetime | None
-    venue_name: str | None
-    is_all_day: bool
+    @property
+    def title(self) -> str: ...
+
+    @property
+    def start_time(self) -> datetime | None: ...
+
+    @property
+    def venue_name(self) -> str | None: ...
+
+    @property
+    def is_all_day(self) -> bool: ...
 
 
 class SourceRank(Protocol):
     """The yaml-side source registry the projection consults; `SourceConfig` satisfies it."""
 
-    key: str
-    priority: int
-    enabled: bool
+    @property
+    def key(self) -> str: ...
+
+    @property
+    def priority(self) -> int: ...
+
+    @property
+    def enabled(self) -> bool: ...
 
 
 @dataclass(frozen=True)
@@ -295,13 +311,16 @@ def resolve_cluster(members: Sequence[Observation]) -> ResolvedEvent:
     return replace(resolved, canonical_key=canonical_key(resolved))
 
 
-def _as_datetime(value) -> datetime | None:
+def parse_datetime(value) -> datetime | None:
+    """Read a stored timestamp: datetimes and None pass through, unparseable values are None."""
     if value is None or isinstance(value, datetime):
         return value
-    try:
-        return datetime.fromisoformat(str(value))
-    except ValueError:
-        return None
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    return None
 
 
 def _start_of_day(now: datetime) -> datetime:
@@ -336,7 +355,7 @@ def _load_observations(
             continue
         # A source that never recorded a success predates the timestamp rather than
         # having gone quiet, so only a recorded-but-old success suppresses it.
-        last_success = _as_datetime(row["last_success_at"])
+        last_success = parse_datetime(row["last_success_at"])
         if last_success is not None and last_success < stale_cutoff:
             continue
         live.append(
@@ -350,8 +369,8 @@ def _load_observations(
                 url=row["url"],
                 title=row["title"],
                 description=row["description"],
-                start_time=_as_datetime(row["start_time"]),
-                end_time=_as_datetime(row["end_time"]),
+                start_time=parse_datetime(row["start_time"]),
+                end_time=parse_datetime(row["end_time"]),
                 venue_name=row["venue_name"],
                 venue_address=row["venue_address"],
                 latitude=row["latitude"],
@@ -361,7 +380,7 @@ def _load_observations(
                 category=row["category"],
                 is_all_day=bool(row["is_all_day"]),
                 status=row["status"],
-                last_seen=_as_datetime(row["last_seen"]),
+                last_seen=parse_datetime(row["last_seen"]),
             )
         )
     return live
@@ -373,7 +392,7 @@ def _event_values(resolved: ResolvedEvent) -> tuple:
 
 def _current_values(row: sqlite3.Row) -> tuple:
     return tuple(
-        _as_datetime(row[column]) if column in DATETIME_COLUMNS else row[column]
+        parse_datetime(row[column]) if column in DATETIME_COLUMNS else row[column]
         for column in EVENT_COLUMNS
     )
 
@@ -383,8 +402,8 @@ def _insert_event(conn: sqlite3.Connection, resolved: ResolvedEvent, now: dateti
     placeholders = ", ".join("?" * len(EVENT_COLUMNS))
     row = conn.execute(
         f"""
-        INSERT INTO events ({columns}, created_at, updated_at, is_stale)
-        VALUES ({placeholders}, ?, ?, FALSE)
+        INSERT INTO events ({columns}, created_at, updated_at)
+        VALUES ({placeholders}, ?, ?)
         RETURNING id
         """,
         (*_event_values(resolved), now, now),
@@ -400,11 +419,11 @@ def _update_event(
     now: datetime,
 ) -> None:
     values = _event_values(resolved)
-    if _current_values(current) == values and not current["is_stale"]:
+    if _current_values(current) == values:
         return
     assignments = ", ".join(f"{column} = ?" for column in EVENT_COLUMNS)
     conn.execute(
-        f"UPDATE events SET {assignments}, updated_at = ?, is_stale = FALSE WHERE id = ?",
+        f"UPDATE events SET {assignments}, updated_at = ? WHERE id = ?",
         (*values, now, event_id),
     )
 
@@ -480,12 +499,21 @@ def project(conn: sqlite3.Connection, source_configs: Iterable[SourceRank], now:
     _drop_unclaimed(conn, claimed)
     _clear_reassigned_identities(conn, claims, snapshot)
     for cluster, event_id in claims:
-        resolved = resolve_cluster(cluster)
-        if event_id is None:
-            event_id = _insert_event(conn, resolved, now)
-        else:
-            _update_event(conn, event_id, snapshot[event_id], resolved, now)
-        _link_members(conn, cluster, event_id)
+        try:
+            resolved = resolve_cluster(cluster)
+            if event_id is None:
+                event_id = _insert_event(conn, resolved, now)
+            else:
+                _update_event(conn, event_id, snapshot[event_id], resolved, now)
+            _link_members(conn, cluster, event_id)
+        except Exception:
+            logger.error(
+                "projection failed for cluster: observation_ids=%s source_ids=%s titles=%s",
+                [member.id for member in cluster],
+                [member.source_id for member in cluster],
+                [member.title for member in cluster],
+            )
+            raise
 
     logger.debug(
         "projected %d events from %d live observations",

@@ -1,37 +1,39 @@
 """SQLite storage for canonical events and source-level observations."""
 
+import logging
 import sqlite3
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Literal
 
 from eventscout.config import settings
 from eventscout.projection import (
+    STATUS_SCHEDULED,
     SourceRank,
     canonical_key,
-    events_match,
     normalize_url,
+    parse_datetime,
     project,
 )
+
+logger = logging.getLogger(__name__)
 
 sqlite3.register_adapter(datetime, lambda value: value.isoformat(" "))
 sqlite3.register_converter("DATETIME", lambda raw: datetime.fromisoformat(raw.decode()))
 
 BUSY_TIMEOUT_MS = 5000
 
+# ALTER TABLE ... DROP COLUMN landed in SQLite 3.35.0.
+DROP_COLUMN_VERSION = (3, 35, 0)
 
-def _parse_datetime(value) -> datetime | None:
-    if value is None or isinstance(value, datetime):
-        return value
-    if isinstance(value, str):
-        try:
-            return datetime.fromisoformat(value)
-        except ValueError:
-            return None
-    return None
+# Shared by the listing and its header count so the two can never drift. An all-day row is
+# stored at midnight, so comparing it at date granularity keeps it listed for the whole day
+# rather than dropping it the moment an "upcoming" filter passes 00:00.
+START_DATE_CONDITION = (
+    "(events.start_time >= ? OR (events.is_all_day AND date(events.start_time) >= date(?)))"
+)
 
 
 @dataclass
@@ -54,11 +56,10 @@ class Event:
     source_id: int | None = None
     source_event_id: str | None = None
     canonical_key: str | None = None
-    status: str = "scheduled"
+    status: str = STATUS_SCHEDULED
     is_all_day: bool = False
     created_at: datetime | None = None
     updated_at: datetime | None = None
-    is_stale: bool = False
     source_count: int = 1
     source_names: str | None = None
 
@@ -67,7 +68,7 @@ class Event:
 class Source:
     """Collector source and its latest run status."""
 
-    id: int | None = None
+    id: int
     name: str = ""
     key: str | None = None
     priority: int | None = None
@@ -96,24 +97,17 @@ class EventSource:
 
 
 @dataclass
-class UpsertResult:
-    event: Event
-    status: Literal["created", "merged", "updated"]
-
-
-@dataclass
 class EventFilters:
     search: str | None = None
     category: str | None = None
     start_date: datetime | None = None
     end_date: datetime | None = None
     source_id: int | None = None
-    include_stale: bool = False
     limit: int = 100
     offset: int = 0
 
 
-SCHEMA = """
+SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS sources (
     id INTEGER PRIMARY KEY,
     name TEXT UNIQUE NOT NULL,
@@ -142,18 +136,16 @@ CREATE TABLE IF NOT EXISTS events (
     source_id INTEGER REFERENCES sources(id),
     source_event_id TEXT,
     canonical_key TEXT,
-    status TEXT NOT NULL DEFAULT 'scheduled',
+    status TEXT NOT NULL DEFAULT '{STATUS_SCHEDULED}',
     is_all_day BOOLEAN DEFAULT FALSE,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    is_stale BOOLEAN DEFAULT FALSE,
     UNIQUE(source_id, source_event_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_start_time ON events(start_time);
 CREATE INDEX IF NOT EXISTS idx_events_category ON events(category);
 CREATE INDEX IF NOT EXISTS idx_events_source_id ON events(source_id);
-CREATE INDEX IF NOT EXISTS idx_events_is_stale ON events(is_stale);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
     title,
@@ -181,8 +173,8 @@ CREATE TRIGGER IF NOT EXISTS events_au AFTER UPDATE ON events BEGIN
 END;
 """
 
-OBSERVATIONS_TABLE = """
-CREATE TABLE IF NOT EXISTS {table} (
+OBSERVATIONS_TABLE = f"""
+CREATE TABLE IF NOT EXISTS {{table}} (
     id INTEGER PRIMARY KEY,
     event_id INTEGER,
     source_id INTEGER NOT NULL REFERENCES sources(id),
@@ -201,7 +193,7 @@ CREATE TABLE IF NOT EXISTS {table} (
     price TEXT,
     category TEXT,
     is_all_day BOOLEAN DEFAULT FALSE,
-    status TEXT NOT NULL DEFAULT 'scheduled',
+    status TEXT NOT NULL DEFAULT '{STATUS_SCHEDULED}',
     last_seen DATETIME,
     is_stale BOOLEAN DEFAULT FALSE,
     UNIQUE(source_id, source_event_id)
@@ -227,35 +219,76 @@ OBSERVATION_BACKFILL_COLUMNS = (
 
 OBSERVATION_EXTENDED_COLUMNS = (*OBSERVATION_BACKFILL_COLUMNS, "is_all_day")
 
+# Every column a source run writes, apart from the (source_id, source_event_id) conflict key
+# and the run-stamped last_seen/is_stale. Each name is an `Event` attribute except
+# normalized_url, which `_observation_values` derives.
+OBSERVATION_WRITE_COLUMNS = (
+    "url",
+    "normalized_url",
+    "title",
+    "description",
+    "start_time",
+    "end_time",
+    "venue_name",
+    "venue_address",
+    "latitude",
+    "longitude",
+    "image_url",
+    "price",
+    "category",
+    "is_all_day",
+    "status",
+)
+
+OBSERVATION_UPSERT = f"""
+INSERT INTO event_observations (
+    source_id, source_event_id, {", ".join(OBSERVATION_WRITE_COLUMNS)}, last_seen, is_stale
+) VALUES (?, ?, {", ".join("?" * len(OBSERVATION_WRITE_COLUMNS))}, ?, FALSE)
+ON CONFLICT(source_id, source_event_id) DO UPDATE SET
+    {", ".join(f"{column} = excluded.{column}" for column in OBSERVATION_WRITE_COLUMNS)},
+    last_seen = excluded.last_seen,
+    is_stale = FALSE
+"""
+
 
 def build_fts_query(search: str) -> str:
     """Turn free-text search into an FTS5 expression that cannot be query syntax.
 
     Every whitespace token is wrapped in double quotes, so parentheses, hyphens,
-    apostrophes and operator words reach FTS5 as literal terms. Embedded quotes are
-    dropped rather than escaped — they only ever end a phrase early. The final token
+    apostrophes and operator words reach FTS5 as literal terms. Embedded quotes and NUL
+    bytes become spaces rather than being escaped: a quote only ever ends a phrase early,
+    and SQLite truncates a bound string at the first NUL, which would silently search for
+    a prefix of what was typed and can leave an unbalanced quote behind. The final token
     takes a `*` so search matches as the user is still typing it. Returns "" when
     nothing quotable remains; an empty MATCH is a syntax error, so callers skip it.
     """
-    tokens = [token for token in (raw.replace('"', " ").strip() for raw in search.split()) if token]
+    cleaned = (raw.replace('"', " ").replace("\x00", " ").strip() for raw in search.split())
+    tokens = [token for token in cleaned if token]
     if not tokens:
         return ""
     *leading, last = tokens
     return " ".join([*(f'"{token}"' for token in leading), f'"{last}"*'])
 
 
+def _observation_values(event: Event) -> tuple:
+    return tuple(
+        normalize_url(event.url) if column == "normalized_url" else getattr(event, column)
+        for column in OBSERVATION_WRITE_COLUMNS
+    )
+
+
 def _row_to_event(row: sqlite3.Row) -> Event:
     data = dict(row)
     for column in ["start_time", "end_time", "created_at", "updated_at"]:
         if column in data:
-            data[column] = _parse_datetime(data[column])
+            data[column] = parse_datetime(data[column])
     return Event(**data)
 
 
 def _row_to_source(row: sqlite3.Row) -> Source:
     data = dict(row)
-    data["last_scraped"] = _parse_datetime(data.get("last_scraped"))
-    data["last_success_at"] = _parse_datetime(data.get("last_success_at"))
+    data["last_scraped"] = parse_datetime(data.get("last_scraped"))
+    data["last_success_at"] = parse_datetime(data.get("last_success_at"))
     return Source(**data)
 
 
@@ -276,13 +309,15 @@ class Database:
             timeout=BUSY_TIMEOUT_MS / 1000,
             isolation_level=None if immediate else "DEFERRED",
         )
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
-        if immediate:
-            conn.execute("BEGIN IMMEDIATE")
         try:
+            # Setup runs inside the try: a busy database can fail the pragmas or the
+            # BEGIN, and those connections have to reach finally: conn.close() too.
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+            if immediate:
+                conn.execute("BEGIN IMMEDIATE")
             yield conn
             conn.commit()
         except Exception:
@@ -300,12 +335,29 @@ class Database:
                 migrated = True
             if columns and "status" not in columns:
                 conn.execute(
-                    "ALTER TABLE events ADD COLUMN status TEXT NOT NULL DEFAULT 'scheduled'"
+                    "ALTER TABLE events "
+                    f"ADD COLUMN status TEXT NOT NULL DEFAULT '{STATUS_SCHEDULED}'"
                 )
                 migrated = True
             if columns and "is_all_day" not in columns:
                 conn.execute("ALTER TABLE events ADD COLUMN is_all_day BOOLEAN DEFAULT FALSE")
                 migrated = True
+            if "is_stale" in columns:
+                # Staleness lives on the observation now; the projection never wrote this
+                # column. Its old index has to go first — SQLite will not drop an indexed
+                # column — and no trigger or view reads it.
+                conn.execute("DROP INDEX IF EXISTS idx_events_is_stale")
+                if sqlite3.sqlite_version_info >= DROP_COLUMN_VERSION:
+                    conn.execute("ALTER TABLE events DROP COLUMN is_stale")
+                    migrated = True
+                else:
+                    # Nothing reads the column, so leaving it costs a little space and no
+                    # correctness. `migrated` stays put: this branch runs on every open
+                    # under an old SQLite, and it must not re-trigger the one-shot backfill.
+                    logger.warning(
+                        "SQLite %s predates DROP COLUMN; events.is_stale stays orphaned",
+                        sqlite3.sqlite_version,
+                    )
             conn.executescript(SCHEMA)
             conn.execute(OBSERVATIONS_TABLE.format(table="event_observations"))
             source_columns = {
@@ -328,7 +380,7 @@ class Database:
             if "status" not in observation_columns:
                 conn.execute(
                     "ALTER TABLE event_observations "
-                    "ADD COLUMN status TEXT NOT NULL DEFAULT 'scheduled'"
+                    f"ADD COLUMN status TEXT NOT NULL DEFAULT '{STATUS_SCHEDULED}'"
                 )
                 migrated = True
             if self._observations_need_rebuild(conn):
@@ -343,8 +395,13 @@ class Database:
                 # delete trigger fail on the next write, backfill or projection alike.
                 conn.execute("INSERT INTO events_fts(events_fts) VALUES('rebuild')")
             now = datetime.now()
-            self._backfill_observations(conn, now)
-            self._backfill_observation_fields(conn, now)
+            adopted = self._backfill_observations(conn, now)
+            if migrated or adopted:
+                # Only observations this pass migrated or adopted can be missing fields the
+                # events row still holds. Running it on every open instead would keep
+                # copying a canonical row's resolved values back down onto every source
+                # observation linked to it, smearing one source's text across the others.
+                self._backfill_observation_fields(conn, now)
 
     def _observations_need_rebuild(self, conn: sqlite3.Connection) -> bool:
         """Detect the pre-projection table shape: NOT NULL/cascading event_id or missing fields."""
@@ -384,7 +441,8 @@ class Database:
         conn.execute("DROP TABLE event_observations")
         conn.execute("ALTER TABLE event_observations_rebuilt RENAME TO event_observations")
 
-    def _backfill_observations(self, conn: sqlite3.Connection, now: datetime) -> None:
+    def _backfill_observations(self, conn: sqlite3.Connection, now: datetime) -> int:
+        """Adopt legacy event rows that never got an observation; returns how many."""
         rows = conn.execute(
             """
             SELECT * FROM events
@@ -404,8 +462,8 @@ class Database:
                 """
                 INSERT INTO event_observations (
                     event_id, source_id, source_event_id, url, normalized_url,
-                    title, start_time, venue_name, status, last_seen, is_stale
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    title, start_time, venue_name, status, last_seen
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     event.id,
@@ -418,9 +476,9 @@ class Database:
                     event.venue_name,
                     event.status,
                     now,
-                    event.is_stale,
                 ),
             )
+        return len(rows)
 
     def _backfill_observation_fields(self, conn: sqlite3.Connection, now: datetime) -> None:
         """Copy extended fields from linked events onto observations that still lack them."""
@@ -460,9 +518,10 @@ class Database:
                 "UPDATE sources SET name = ?, priority = COALESCE(?, priority) WHERE key = ?",
                 (display_name, priority, key),
             )
-            return _row_to_source(
-                conn.execute("SELECT * FROM sources WHERE key = ?", (key,)).fetchone()
-            )
+            row = conn.execute("SELECT * FROM sources WHERE key = ?", (key,)).fetchone()
+            if row is None:
+                raise RuntimeError(f"source {key!r} vanished between write and read")
+            return _row_to_source(row)
 
     def record_source_run(
         self,
@@ -527,51 +586,8 @@ class Database:
             if not event.source_event_id:
                 raise ValueError("event source_event_id is required")
             conn.execute(
-                """
-                INSERT INTO event_observations (
-                    source_id, source_event_id, url, normalized_url, title, description,
-                    start_time, end_time, venue_name, venue_address, latitude, longitude,
-                    image_url, price, category, is_all_day, status, last_seen, is_stale
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE)
-                ON CONFLICT(source_id, source_event_id) DO UPDATE SET
-                    url = excluded.url,
-                    normalized_url = excluded.normalized_url,
-                    title = excluded.title,
-                    description = excluded.description,
-                    start_time = excluded.start_time,
-                    end_time = excluded.end_time,
-                    venue_name = excluded.venue_name,
-                    venue_address = excluded.venue_address,
-                    latitude = excluded.latitude,
-                    longitude = excluded.longitude,
-                    image_url = excluded.image_url,
-                    price = excluded.price,
-                    category = excluded.category,
-                    is_all_day = excluded.is_all_day,
-                    status = excluded.status,
-                    last_seen = excluded.last_seen,
-                    is_stale = FALSE
-                """,
-                (
-                    source_id,
-                    event.source_event_id,
-                    event.url,
-                    normalize_url(event.url),
-                    event.title,
-                    event.description,
-                    event.start_time,
-                    event.end_time,
-                    event.venue_name,
-                    event.venue_address,
-                    event.latitude,
-                    event.longitude,
-                    event.image_url,
-                    event.price,
-                    event.category,
-                    event.is_all_day,
-                    event.status,
-                    now,
-                ),
+                OBSERVATION_UPSERT,
+                (source_id, event.source_event_id, *_observation_values(event), now),
             )
         identifiers = [event.source_event_id for event in events]
         kept = ""
@@ -593,247 +609,6 @@ class Database:
         now = now or datetime.now()
         with self.connection(immediate=True) as conn:
             return project(conn, source_configs, now)
-
-    def upsert_event(self, event: Event, now: datetime | None = None) -> Event:
-        return self.upsert_event_with_result(event, now=now).event
-
-    def upsert_event_with_result(self, event: Event, now: datetime | None = None) -> UpsertResult:
-        if not event.title or not event.start_time or not event.url:
-            raise ValueError("event title, start_time, and url are required")
-        if event.source_id is None or not event.source_event_id:
-            raise ValueError("event source_id and source_event_id are required")
-
-        now = now or datetime.now()
-        event.canonical_key = canonical_key(event)
-        with self.connection() as conn:
-            observation = conn.execute(
-                """
-                SELECT event_id FROM event_observations
-                WHERE source_id = ? AND source_event_id = ? AND event_id IS NOT NULL
-                """,
-                (event.source_id, event.source_event_id),
-            ).fetchone()
-            if observation:
-                event_id = observation["event_id"]
-                self._update_observation(conn, event_id, event, now)
-                self._merge_into_event(conn, event_id, event, now)
-                return UpsertResult(self._get_event_with_sources(conn, event_id), "updated")
-
-            match = self._find_duplicate(conn, event)
-            if match:
-                event_id = match.id
-                self._insert_observation(conn, event_id, event, now)
-                self._merge_into_event(conn, event_id, event, now)
-                return UpsertResult(self._get_event_with_sources(conn, event_id), "merged")
-
-            row = conn.execute(
-                """
-                INSERT INTO events (
-                    title, description, start_time, end_time, venue_name, venue_address,
-                    latitude, longitude, url, image_url, price, category, source_id,
-                    source_event_id, canonical_key, status, is_all_day,
-                    created_at, updated_at, is_stale
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE)
-                RETURNING id
-                """,
-                (
-                    event.title,
-                    event.description,
-                    event.start_time,
-                    event.end_time,
-                    event.venue_name,
-                    event.venue_address,
-                    event.latitude,
-                    event.longitude,
-                    event.url,
-                    event.image_url,
-                    event.price,
-                    event.category,
-                    event.source_id,
-                    event.source_event_id,
-                    event.canonical_key,
-                    event.status,
-                    event.is_all_day,
-                    now,
-                    now,
-                ),
-            ).fetchone()
-            event_id = row["id"]
-            self._insert_observation(conn, event_id, event, now)
-            return UpsertResult(self._get_event_with_sources(conn, event_id), "created")
-
-    def _find_duplicate(self, conn: sqlite3.Connection, event: Event) -> Event | None:
-        normalized = normalize_url(event.url)
-        url_rows = conn.execute(
-            """
-            SELECT events.* FROM events
-            JOIN event_observations ON event_observations.event_id = events.id
-            WHERE event_observations.normalized_url = ?
-              AND date(events.start_time) = date(?)
-            """,
-            (normalized, event.start_time),
-        ).fetchall()
-        for row in url_rows:
-            candidate = _row_to_event(row)
-            if events_match(candidate, event):
-                return candidate
-
-        exact = conn.execute(
-            "SELECT * FROM events WHERE canonical_key = ? LIMIT 1", (event.canonical_key,)
-        ).fetchone()
-        if exact:
-            return _row_to_event(exact)
-
-        rows = conn.execute(
-            "SELECT * FROM events WHERE date(start_time) = date(?) AND is_stale = FALSE",
-            (event.start_time,),
-        ).fetchall()
-        for row in rows:
-            candidate = _row_to_event(row)
-            if events_match(candidate, event):
-                return candidate
-        return None
-
-    def _insert_observation(
-        self, conn: sqlite3.Connection, event_id: int, event: Event, now: datetime
-    ) -> None:
-        conn.execute(
-            """
-            INSERT INTO event_observations (
-                event_id, source_id, source_event_id, url, normalized_url, title, description,
-                start_time, end_time, venue_name, venue_address, latitude, longitude,
-                image_url, price, category, is_all_day, status, last_seen, is_stale
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE)
-            ON CONFLICT(source_id, source_event_id) DO UPDATE SET
-                event_id = excluded.event_id,
-                url = excluded.url,
-                normalized_url = excluded.normalized_url,
-                title = excluded.title,
-                description = excluded.description,
-                start_time = excluded.start_time,
-                end_time = excluded.end_time,
-                venue_name = excluded.venue_name,
-                venue_address = excluded.venue_address,
-                latitude = excluded.latitude,
-                longitude = excluded.longitude,
-                image_url = excluded.image_url,
-                price = excluded.price,
-                category = excluded.category,
-                is_all_day = excluded.is_all_day,
-                status = excluded.status,
-                last_seen = excluded.last_seen,
-                is_stale = FALSE
-            """,
-            (
-                event_id,
-                event.source_id,
-                event.source_event_id,
-                event.url,
-                normalize_url(event.url),
-                event.title,
-                event.description,
-                event.start_time,
-                event.end_time,
-                event.venue_name,
-                event.venue_address,
-                event.latitude,
-                event.longitude,
-                event.image_url,
-                event.price,
-                event.category,
-                event.is_all_day,
-                event.status,
-                now,
-            ),
-        )
-
-    def _update_observation(
-        self, conn: sqlite3.Connection, event_id: int, event: Event, now: datetime
-    ) -> None:
-        conn.execute(
-            """
-            UPDATE event_observations
-            SET event_id = ?, url = ?, normalized_url = ?, title = ?, description = ?,
-                start_time = ?, end_time = ?, venue_name = ?, venue_address = ?,
-                latitude = ?, longitude = ?, image_url = ?, price = ?, category = ?,
-                is_all_day = ?, status = ?, last_seen = ?, is_stale = FALSE
-            WHERE source_id = ? AND source_event_id = ?
-            """,
-            (
-                event_id,
-                event.url,
-                normalize_url(event.url),
-                event.title,
-                event.description,
-                event.start_time,
-                event.end_time,
-                event.venue_name,
-                event.venue_address,
-                event.latitude,
-                event.longitude,
-                event.image_url,
-                event.price,
-                event.category,
-                event.is_all_day,
-                event.status,
-                now,
-                event.source_id,
-                event.source_event_id,
-            ),
-        )
-
-    def _merge_into_event(
-        self, conn: sqlite3.Connection, event_id: int, incoming: Event, now: datetime
-    ) -> None:
-        existing = _row_to_event(
-            conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
-        )
-
-        def longer(current: str | None, new: str | None) -> str | None:
-            if not current:
-                return new
-            if new and len(new) > len(current):
-                return new
-            return current
-
-        description = longer(existing.description, incoming.description)
-        address = longer(existing.venue_address, incoming.venue_address)
-        image = existing.image_url or incoming.image_url
-        end_time = existing.end_time or incoming.end_time
-        latitude = existing.latitude if existing.latitude is not None else incoming.latitude
-        longitude = existing.longitude if existing.longitude is not None else incoming.longitude
-        price = existing.price or incoming.price
-        category = existing.category or incoming.category
-        if existing.category == "Community" and incoming.category:
-            category = incoming.category
-        status_priority = {"scheduled": 0, "postponed": 1, "cancelled": 2}
-        status = max(
-            (existing.status, incoming.status),
-            key=lambda value: status_priority.get(value, 0),
-        )
-
-        conn.execute(
-            """
-            UPDATE events
-            SET description = ?, end_time = ?, venue_address = ?, latitude = ?, longitude = ?,
-                image_url = ?, price = ?, category = ?, status = ?,
-                updated_at = ?, is_stale = FALSE
-            WHERE id = ?
-            """,
-            (
-                description,
-                end_time,
-                address,
-                latitude,
-                longitude,
-                image,
-                price,
-                category,
-                status,
-                now,
-                event_id,
-            ),
-        )
 
     def _get_event_with_sources(self, conn: sqlite3.Connection, event_id: int) -> Event:
         row = conn.execute(
@@ -872,19 +647,14 @@ class Database:
                 source_event_id=row["source_event_id"],
                 url=row["url"],
                 title=row["title"],
-                start_time=_parse_datetime(row["start_time"]),
+                start_time=parse_datetime(row["start_time"]),
                 venue_name=row["venue_name"],
                 status=row["status"],
-                last_seen=_parse_datetime(row["last_seen"]),
+                last_seen=parse_datetime(row["last_seen"]),
                 is_stale=bool(row["is_stale"]),
             )
             for row in rows
         ]
-
-    def upsert_events(self, events: list[Event]) -> int:
-        for event in events:
-            self.upsert_event(event)
-        return len(events)
 
     def get_events(self, filters: EventFilters | None = None) -> list[Event]:
         filters = filters or EventFilters()
@@ -900,8 +670,8 @@ class Database:
             conditions.append("events.category = ?")
             params.append(filters.category)
         if filters.start_date:
-            conditions.append("events.start_time >= ?")
-            params.append(filters.start_date)
+            conditions.append(START_DATE_CONDITION)
+            params.extend([filters.start_date, filters.start_date])
         if filters.end_date:
             conditions.append("events.start_time <= ?")
             params.append(filters.end_date)
@@ -912,8 +682,6 @@ class Database:
                 "AND source_observation.source_id = ?)"
             )
             params.append(filters.source_id)
-        if not filters.include_stale:
-            conditions.append("events.is_stale = FALSE")
         # Status is not a visibility filter: a cancelled event stays listed with its badge
         # until the date filter drops it (R13).
 
@@ -947,51 +715,29 @@ class Database:
             rows = conn.execute(
                 """
                 SELECT DISTINCT category FROM events
-                WHERE category IS NOT NULL AND is_stale = FALSE
+                WHERE category IS NOT NULL
                 ORDER BY category
                 """
             ).fetchall()
         return [row["category"] for row in rows]
 
-    def mark_source_events_stale(self, source_id: int) -> int:
-        with self.connection() as conn:
-            cursor = conn.execute(
-                "UPDATE event_observations SET is_stale = TRUE WHERE source_id = ?",
-                (source_id,),
-            )
-            conn.execute(
-                """
-                UPDATE events
-                SET is_stale = NOT EXISTS (
-                    SELECT 1 FROM event_observations observation
-                    WHERE observation.event_id = events.id AND observation.is_stale = FALSE
-                )
-                """
-            )
-            return cursor.rowcount
+    def get_event_count(self, start_date: datetime | None = None) -> int:
+        """Count listable events on `get_events`' own semantics, sharing its date bound.
 
-    def delete_old_events(self, days: int) -> int:
+        Callers that pass the same `start_date` they listed with get a header count that
+        cannot claim more events than the page shows.
+        """
+        where = f"WHERE {START_DATE_CONDITION}" if start_date else ""
+        params = [start_date, start_date] if start_date else []
         with self.connection() as conn:
-            cursor = conn.execute(
-                "DELETE FROM events WHERE start_time < datetime('now', ? || ' days')",
-                (-days,),
-            )
-            return cursor.rowcount
-
-    def get_event_count(self) -> int:
-        """Count listable events, on the same status semantics as `get_events`."""
-        with self.connection() as conn:
-            row = conn.execute(
-                "SELECT COUNT(*) AS count FROM events WHERE is_stale = FALSE"
-            ).fetchone()
+            row = conn.execute(f"SELECT COUNT(*) AS count FROM events {where}", params).fetchone()
             return row["count"]
 
     def get_observation_count(self) -> int:
         """Count observations backing a canonical event; unprojected rows collapse nothing."""
         with self.connection() as conn:
             row = conn.execute(
-                "SELECT COUNT(*) AS count FROM event_observations "
-                "WHERE is_stale = FALSE AND event_id IS NOT NULL"
+                "SELECT COUNT(*) AS count FROM event_observations WHERE event_id IS NOT NULL"
             ).fetchone()
             return row["count"]
 
