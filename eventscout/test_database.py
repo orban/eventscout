@@ -1,3 +1,4 @@
+import logging
 import sqlite3
 import threading
 from datetime import datetime, timedelta
@@ -261,6 +262,19 @@ def test_a_renamed_source_keeps_its_row_when_the_key_is_unchanged(tmp_path):
     assert renamed.id == original.id
     assert renamed.name == "Do The Bay"
     assert len(db.get_all_sources()) == 1
+
+
+def test_a_rekeyed_source_with_the_same_display_name_adopts_the_row(tmp_path, caplog):
+    db = Database(tmp_path / "events.db")
+    original = db.get_or_create_source("funcheap", "SF Funcheap", priority=3)
+
+    with caplog.at_level(logging.WARNING, logger="eventscout.database"):
+        rekeyed = db.get_or_create_source("sf-funcheap", "SF Funcheap", priority=3)
+
+    assert rekeyed.id == original.id
+    assert rekeyed.key == "sf-funcheap"
+    assert len(db.get_all_sources()) == 1
+    assert "rekeyed" in caplog.text
 
 
 def test_a_database_predating_source_keys_migrates_and_adopts_by_display_name(tmp_path):

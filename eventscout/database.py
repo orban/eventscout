@@ -543,11 +543,21 @@ class Database:
         with self.connection() as conn:
             row = conn.execute("SELECT id FROM sources WHERE key = ?", (key,)).fetchone()
             if not row:
-                legacy = conn.execute(
-                    "SELECT id FROM sources WHERE key IS NULL AND name = ?", (display_name,)
+                named = conn.execute(
+                    "SELECT id, key FROM sources WHERE name = ?", (display_name,)
                 ).fetchone()
-                if legacy:
-                    conn.execute("UPDATE sources SET key = ? WHERE id = ?", (key, legacy["id"]))
+                if named:
+                    # Adopt the same-name row instead of tripping UNIQUE(name): a NULL
+                    # key predates keys, a different key means the yaml key changed;
+                    # either way the row keeps its id, observations, and history.
+                    if named["key"] is not None:
+                        logger.warning(
+                            "source %r rekeyed from %r to %r; keeping the existing row",
+                            display_name,
+                            named["key"],
+                            key,
+                        )
+                    conn.execute("UPDATE sources SET key = ? WHERE id = ?", (key, named["id"]))
                 else:
                     conn.execute(
                         "INSERT INTO sources (key, name) VALUES (?, ?)", (key, display_name)
