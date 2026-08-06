@@ -1,7 +1,7 @@
 """Parser for the San Francisco-only Funcheap calendar table."""
 
 import re
-from datetime import datetime
+from datetime import datetime, time
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
@@ -65,8 +65,9 @@ class FuncheapParser(BaseParser):
         title, url = max(links, key=lambda item: len(item[0]))
         row_text = self.clean_text(row.get_text(" ", strip=True))
         start_time, end_time = self.parse_time_range(event_date, row_text)
-        if not start_time:
-            return None
+        is_all_day = start_time is None
+        if is_all_day:
+            start_time = datetime.combine(event_date, time.min)
 
         venue = None
         venue_element = row.select_one(".venue, .location, [class*='venue'], [class*='location']")
@@ -90,6 +91,7 @@ class FuncheapParser(BaseParser):
             url=url,
             price=price,
             category=category,
+            is_all_day=is_all_day,
             status=self.event_status(f"{title} {row_text}"),
             source_event_id=source_event_id,
         )

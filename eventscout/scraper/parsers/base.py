@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from bs4 import BeautifulSoup
 
 from eventscout.database import Event
+from eventscout.projection import STATUS_CANCELLED, STATUS_POSTPONED, STATUS_SCHEDULED
 
 if TYPE_CHECKING:
     from playwright.async_api import Page
@@ -27,6 +28,19 @@ class SourceConfig:
     requires_js: bool = False
     enabled: bool = True
     extra: dict = field(default_factory=dict)
+
+
+CLOCK_PATTERN = re.compile(
+    r"\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)(?![a-z])"
+    r"|\d{1,2}(?::\d{2})?[ap](?![a-z])"
+    r"|\b(?:12\s*noon|noon|midnight)\b",
+    re.IGNORECASE,
+)
+
+TIME_RANGE_PATTERN = re.compile(
+    r"\b(\d{1,2}(?::\d{2})?)\s*[-–—]\s*(\d{1,2}(?::\d{2})?)\s*(a\.?m\.?|p\.?m\.?|[ap])(?![a-z])",
+    re.IGNORECASE,
+)
 
 
 class BaseParser(ABC):
@@ -104,10 +118,10 @@ class BaseParser(ABC):
         """Normalize explicit cancellation and postponement markers."""
         normalized = text.casefold()
         if re.search(r"\b(cancelled|canceled)\b", normalized):
-            return "cancelled"
+            return STATUS_CANCELLED
         if re.search(r"\b(postponed|rescheduled)\b", normalized):
-            return "postponed"
-        return "scheduled"
+            return STATUS_POSTPONED
+        return STATUS_SCHEDULED
 
     def normalize_price(self, price: str) -> str:
         value = self.clean_text(price).casefold()
@@ -183,24 +197,53 @@ class BaseParser(ABC):
     def parse_time_range(
         self, event_date: date, value: str
     ) -> tuple[datetime | None, datetime | None]:
-        clocks = re.findall(
-            r"(?:\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?|[ap])|12\s*noon|noon|midnight)",
-            value,
-            re.IGNORECASE,
-        )
+        clocks = list(CLOCK_PATTERN.finditer(value))
+        spanning = TIME_RANGE_PATTERN.search(value)
+        if spanning and (not clocks or spanning.start() <= clocks[0].start()):
+            start_clock, end_clock = self._range_clocks(spanning)
+            if start_clock:
+                return self._combine(event_date, start_clock, end_clock)
         if not clocks:
             return None, None
-        start_clock = self.parse_clock(clocks[0])
+        start_clock = self.parse_clock(clocks[0].group(0))
         if not start_clock:
             return None, None
+        end_clock = self.parse_clock(clocks[1].group(0)) if len(clocks) > 1 else None
+        return self._combine(event_date, start_clock, end_clock)
+
+    @classmethod
+    def _range_clocks(cls, match: re.Match) -> tuple[time | None, time | None]:
+        """Read a bare range start ("7-10pm") under the meridiem stated at the range end."""
+        start_text, end_text, meridiem = match.group(1), match.group(2), match.group(3)
+        meridiem = meridiem[0].casefold()
+        start_clock = cls.parse_clock(f"{start_text}{meridiem}m")
+        end_clock = cls.parse_clock(f"{end_text}{meridiem}m")
+        if start_clock and end_clock and start_clock > end_clock:
+            other = "a" if meridiem == "p" else "p"
+            flipped = cls.parse_clock(f"{start_text}{other}m")
+            if flipped and cls._forward_minutes(flipped, end_clock) < cls._forward_minutes(
+                start_clock, end_clock
+            ):
+                start_clock = flipped
+        return start_clock, end_clock
+
+    @staticmethod
+    def _forward_minutes(start_clock: time, end_clock: time) -> int:
+        """Minutes from start_clock forward to end_clock, wrapping past midnight."""
+        start_minutes = start_clock.hour * 60 + start_clock.minute
+        end_minutes = end_clock.hour * 60 + end_clock.minute
+        return (end_minutes - start_minutes) % (24 * 60)
+
+    @staticmethod
+    def _combine(
+        event_date: date, start_clock: time, end_clock: time | None
+    ) -> tuple[datetime, datetime | None]:
         start = datetime.combine(event_date, start_clock)
-        end = None
-        if len(clocks) > 1:
-            end_clock = self.parse_clock(clocks[1])
-            if end_clock:
-                end = datetime.combine(event_date, end_clock)
-                if end <= start:
-                    end += timedelta(days=1)
+        if not end_clock:
+            return start, None
+        end = datetime.combine(event_date, end_clock)
+        if end <= start:
+            end += timedelta(days=1)
         return start, end
 
     @staticmethod

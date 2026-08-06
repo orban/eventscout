@@ -38,6 +38,13 @@ class DobayParser(BaseParser):
         return events
 
     def _parse_card(self, card, listing_date: date | None, city: str) -> Event | None:
+        try:
+            return self._build_event(card, listing_date, city)
+        except Exception:
+            self.logger.warning("Skipping malformed DoTheBay card", exc_info=True)
+            return None
+
+    def _build_event(self, card, listing_date: date | None, city: str) -> Event | None:
         title_element = card.select_one(
             ".ds-listing-event-title-text[itemprop='name'], .ds-listing-event-title-text"
         )
@@ -51,10 +58,7 @@ class DobayParser(BaseParser):
             return None
 
         source_start = self._metadata_datetime(card, "startDate")
-        time_text = self.clean_text(
-            (card.select_one(".ds-event-time") or card.new_tag("span")).get_text(" ", strip=True)
-        )
-        clock = self.parse_clock(time_text)
+        clock = self.parse_clock(self._content(card, ".ds-event-time"))
         if listing_date and clock:
             start_time = datetime.combine(listing_date, clock)
         elif source_start:
