@@ -1,33 +1,26 @@
 """SQLite storage for canonical events and source-level observations."""
 
-import html
-import re
 import sqlite3
-import unicodedata
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Literal
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from eventscout.config import settings
+from eventscout.projection import (
+    SourceRank,
+    canonical_key,
+    events_match,
+    normalize_url,
+    project,
+)
 
 sqlite3.register_adapter(datetime, lambda value: value.isoformat(" "))
 sqlite3.register_converter("DATETIME", lambda raw: datetime.fromisoformat(raw.decode()))
 
 BUSY_TIMEOUT_MS = 5000
-
-TRACKING_QUERY_KEYS = {
-    "fbclid",
-    "gclid",
-    "mc_cid",
-    "mc_eid",
-    "ref",
-    "source",
-}
 
 
 def _parse_datetime(value) -> datetime | None:
@@ -236,92 +229,6 @@ OBSERVATION_BACKFILL_COLUMNS = (
 OBSERVATION_EXTENDED_COLUMNS = (*OBSERVATION_BACKFILL_COLUMNS, "is_all_day")
 
 
-def normalize_text(value: str | None) -> str:
-    """Normalize human text for deterministic matching."""
-    if not value:
-        return ""
-    value = html.unescape(value)
-    value = unicodedata.normalize("NFKD", value)
-    value = "".join(char for char in value if not unicodedata.combining(char))
-    value = value.casefold().replace("&", " and ")
-    return " ".join(re.findall(r"[a-z0-9]+", value))
-
-
-def normalize_venue(value: str | None) -> str:
-    normalized = normalize_text(value)
-    normalized = re.sub(r"\b(?:san francisco|sf|california|ca)\b", " ", normalized)
-    normalized = re.sub(r"^the\s+", "", normalized)
-    return " ".join(normalized.split())
-
-
-def normalize_url(value: str) -> str:
-    """Remove tracking noise without conflating distinct ticket URLs."""
-    if not value:
-        return ""
-    parts = urlsplit(value)
-    query = [
-        (key, item)
-        for key, item in parse_qsl(parts.query, keep_blank_values=True)
-        if not key.casefold().startswith("utm_") and key.casefold() not in TRACKING_QUERY_KEYS
-    ]
-    host = parts.netloc.casefold()
-    if host.startswith("www."):
-        host = host[4:]
-    path = parts.path.rstrip("/") or "/"
-    return urlunsplit((parts.scheme.casefold(), host, path, urlencode(query), ""))
-
-
-def canonical_key(event: Event) -> str:
-    if not event.start_time:
-        raise ValueError("event.start_time is required")
-    return "|".join(
-        [
-            normalize_text(event.title),
-            event.start_time.strftime("%Y-%m-%dT%H:%M"),
-            normalize_venue(event.venue_name),
-        ]
-    )
-
-
-def _tokens(value: str) -> set[str]:
-    return {token for token in value.split() if token}
-
-
-def _similarity(left: str, right: str) -> tuple[float, float]:
-    if not left or not right:
-        return 0.0, 0.0
-    sequence = SequenceMatcher(None, left, right).ratio()
-    left_tokens = _tokens(left)
-    right_tokens = _tokens(right)
-    containment = len(left_tokens & right_tokens) / min(len(left_tokens), len(right_tokens))
-    return sequence, containment
-
-
-def events_match(left: Event, right: Event) -> bool:
-    """Conservatively decide whether two observations describe one occurrence."""
-    if not left.start_time or not right.start_time:
-        return False
-    if left.start_time.date() != right.start_time.date():
-        return False
-    if abs((left.start_time - right.start_time).total_seconds()) > 90 * 60:
-        return False
-
-    title_sequence, title_containment = _similarity(
-        normalize_text(left.title), normalize_text(right.title)
-    )
-    left_venue = normalize_venue(left.venue_name)
-    right_venue = normalize_venue(right.venue_name)
-    venue_sequence, venue_containment = _similarity(left_venue, right_venue)
-
-    if left_venue and right_venue:
-        venue_matches = venue_sequence >= 0.72 or venue_containment >= 0.8
-    else:
-        venue_matches = title_sequence >= 0.97
-
-    title_matches = title_sequence >= 0.88 or title_containment >= 0.8
-    return title_matches and venue_matches
-
-
 def _row_to_event(row: sqlite3.Row) -> Event:
     data = dict(row)
     for column in ["start_time", "end_time", "created_at", "updated_at"]:
@@ -371,15 +278,19 @@ class Database:
 
     def _init_schema(self) -> None:
         with self.connection() as conn:
+            migrated = False
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(events)").fetchall()}
             if columns and "canonical_key" not in columns:
                 conn.execute("ALTER TABLE events ADD COLUMN canonical_key TEXT")
+                migrated = True
             if columns and "status" not in columns:
                 conn.execute(
                     "ALTER TABLE events ADD COLUMN status TEXT NOT NULL DEFAULT 'scheduled'"
                 )
+                migrated = True
             if columns and "is_all_day" not in columns:
                 conn.execute("ALTER TABLE events ADD COLUMN is_all_day BOOLEAN DEFAULT FALSE")
+                migrated = True
             conn.executescript(SCHEMA)
             conn.execute(OBSERVATIONS_TABLE.format(table="event_observations"))
             source_columns = {
@@ -388,10 +299,13 @@ class Database:
             if "key" not in source_columns:
                 conn.execute("ALTER TABLE sources ADD COLUMN key TEXT")
                 conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_sources_key ON sources(key)")
+                migrated = True
             if "priority" not in source_columns:
                 conn.execute("ALTER TABLE sources ADD COLUMN priority INTEGER")
+                migrated = True
             if "last_success_at" not in source_columns:
                 conn.execute("ALTER TABLE sources ADD COLUMN last_success_at DATETIME")
+                migrated = True
             observation_columns = {
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(event_observations)").fetchall()
@@ -401,12 +315,18 @@ class Database:
                     "ALTER TABLE event_observations "
                     "ADD COLUMN status TEXT NOT NULL DEFAULT 'scheduled'"
                 )
+                migrated = True
             if self._observations_need_rebuild(conn):
                 self._rebuild_observations(conn)
+                migrated = True
             conn.executescript(OBSERVATION_INDEXES)
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_events_canonical_key ON events(canonical_key)"
             )
+            if migrated:
+                # A search index that drifted from events under the old write path makes the
+                # delete trigger fail on the next write, backfill or projection alike.
+                conn.execute("INSERT INTO events_fts(events_fts) VALUES('rebuild')")
             now = datetime.now()
             self._backfill_observations(conn, now)
             self._backfill_observation_fields(conn, now)
@@ -570,16 +490,11 @@ class Database:
 
         Observations of events already past keep their rows so absence from a later run
         cannot erase history; the caller's transaction is what makes the swap atomic.
+        Surviving observations are updated rather than replaced, so the projection's link
+        to their canonical event outlives the run and event ids stay put.
         """
         now = now or datetime.now()
         today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        conn.execute(
-            """
-            DELETE FROM event_observations
-            WHERE source_id = ? AND COALESCE(end_time, start_time) >= ?
-            """,
-            (source_id, today),
-        )
         for event in events:
             if not event.title or not event.start_time or not event.url:
                 raise ValueError("event title, start_time, and url are required")
@@ -632,7 +547,26 @@ class Database:
                     now,
                 ),
             )
+        identifiers = [event.source_event_id for event in events]
+        kept = ""
+        params: list = [source_id, today]
+        if identifiers:
+            kept = f" AND source_event_id NOT IN ({', '.join('?' * len(identifiers))})"
+            params.extend(identifiers)
+        conn.execute(
+            "DELETE FROM event_observations "
+            f"WHERE source_id = ? AND COALESCE(end_time, start_time) >= ?{kept}",
+            params,
+        )
         return len(events)
+
+    def rebuild_projection(
+        self, source_configs: Iterable[SourceRank], now: datetime | None = None
+    ) -> int:
+        """Recompute every canonical event from the live observations, in one transaction."""
+        now = now or datetime.now()
+        with self.connection(immediate=True) as conn:
+            return project(conn, source_configs, now)
 
     def upsert_event(self, event: Event, now: datetime | None = None) -> Event:
         return self.upsert_event_with_result(event, now=now).event
