@@ -161,11 +161,15 @@
         if (event.start) {
             const date = event.start.toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
             const time = event.start.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
-            addModalRow(content, 'When', `${date} at ${time}`);
+            addModalRow(content, 'When', event.allDay ? `${date}, all day` : `${date} at ${time}`);
         }
         addModalRow(content, 'Where', event.extendedProps.venue);
         addModalRow(content, 'Type', event.extendedProps.category);
         addModalRow(content, 'Price', event.extendedProps.price);
+        const status = event.extendedProps.status;
+        if (status && status !== 'scheduled') {
+            addModalRow(content, 'Status', status.charAt(0).toUpperCase() + status.slice(1));
+        }
 
         document.getElementById('modal-link').href = event.url;
         modal.classList.remove('hidden');

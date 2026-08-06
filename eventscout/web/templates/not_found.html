@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+
+{% block title %}Event not found{% endblock %}
+
+{% block content %}
+<div class="mx-auto max-w-xl rounded-2xl border border-[#ded9cd] bg-[#fffdf8] px-6 py-14 text-center shadow-sm">
+    <div class="mx-auto grid h-14 w-14 place-items-center rounded-2xl bg-[#eeeae1] text-[#5d6573]">
+        <svg class="h-7 w-7" aria-hidden="true" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M12 9v4m0 4h.01M10.3 3.9 2.6 17.1A1.6 1.6 0 0 0 4 19.5h16a1.6 1.6 0 0 0 1.4-2.4L13.7 3.9a1.6 1.6 0 0 0-2.8 0Z" /></svg>
+    </div>
+    <h1 class="display-face mt-5 text-3xl font-bold text-[#121722]">We can’t find that event</h1>
+    <p class="mx-auto mt-3 max-w-md text-sm leading-6 text-[#5d6573]">
+        This event may have been updated or removed since you saved the link.
+        The current listings are all on the discovery page.
+    </p>
+    <a href="/" class="button-primary mt-6">Back to the event list</a>
+</div>
+{% endblock %}

@@ -52,8 +52,12 @@
                         <div class="min-w-0">
                             {% if event.start_time %}
                             <time datetime="{{ event.start_time.isoformat() }}" class="mb-1.5 block text-xs font-black uppercase tracking-[0.12em] text-[#f05a2a]">
+                                {% if event.is_all_day %}
+                                All day
+                                {% else %}
                                 {{ event.start_time.strftime('%I:%M %p').lstrip('0') }}
                                 {% if event.end_time %}–{{ event.end_time.strftime('%I:%M %p').lstrip('0') }}{% endif %}
+                                {% endif %}
                             </time>
                             {% endif %}
 
@@ -62,6 +66,12 @@
                                     {{ event.title }}
                                 </a>
                             </h4>
+
+                            {% if event.status in ('cancelled', 'postponed') %}
+                            <p class="mt-2">
+                                <span class="badge badge-{{ event.status }}">{{ event.status | capitalize }}</span>
+                            </p>
+                            {% endif %}
 
                             {% if event.venue_name %}
                             <p class="mt-2 flex items-start gap-1.5 text-sm leading-5 text-[#5d6573]">

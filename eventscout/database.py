@@ -109,7 +109,6 @@ class EventFilters:
     end_date: datetime | None = None
     source_id: int | None = None
     include_stale: bool = False
-    include_inactive: bool = False
     limit: int = 100
     offset: int = 0
 
@@ -227,6 +226,22 @@ OBSERVATION_BACKFILL_COLUMNS = (
 )
 
 OBSERVATION_EXTENDED_COLUMNS = (*OBSERVATION_BACKFILL_COLUMNS, "is_all_day")
+
+
+def build_fts_query(search: str) -> str:
+    """Turn free-text search into an FTS5 expression that cannot be query syntax.
+
+    Every whitespace token is wrapped in double quotes, so parentheses, hyphens,
+    apostrophes and operator words reach FTS5 as literal terms. Embedded quotes are
+    dropped rather than escaped — they only ever end a phrase early. The final token
+    takes a `*` so search matches as the user is still typing it. Returns "" when
+    nothing quotable remains; an empty MATCH is a syntax error, so callers skip it.
+    """
+    tokens = [token for token in (raw.replace('"', " ").strip() for raw in search.split()) if token]
+    if not tokens:
+        return ""
+    *leading, last = tokens
+    return " ".join([*(f'"{token}"' for token in leading), f'"{last}"*'])
 
 
 def _row_to_event(row: sqlite3.Row) -> Event:
@@ -875,11 +890,12 @@ class Database:
         filters = filters or EventFilters()
         conditions: list[str] = []
         params: list = []
-        if filters.search:
+        match = build_fts_query(filters.search) if filters.search else ""
+        if match:
             conditions.append(
                 "events.id IN (SELECT rowid FROM events_fts WHERE events_fts MATCH ?)"
             )
-            params.append(filters.search)
+            params.append(match)
         if filters.category:
             conditions.append("events.category = ?")
             params.append(filters.category)
@@ -898,8 +914,8 @@ class Database:
             params.append(filters.source_id)
         if not filters.include_stale:
             conditions.append("events.is_stale = FALSE")
-        if not filters.include_inactive:
-            conditions.append("events.status = 'scheduled'")
+        # Status is not a visibility filter: a cancelled event stays listed with its badge
+        # until the date filter drops it (R13).
 
         where = " AND ".join(conditions) if conditions else "1=1"
         params.extend([filters.limit, filters.offset])
@@ -962,18 +978,20 @@ class Database:
             )
             return cursor.rowcount
 
-    def get_event_count(self, *, include_inactive: bool = True) -> int:
-        condition = "is_stale = FALSE"
-        if not include_inactive:
-            condition += " AND status = 'scheduled'"
+    def get_event_count(self) -> int:
+        """Count listable events, on the same status semantics as `get_events`."""
         with self.connection() as conn:
-            row = conn.execute(f"SELECT COUNT(*) AS count FROM events WHERE {condition}").fetchone()
+            row = conn.execute(
+                "SELECT COUNT(*) AS count FROM events WHERE is_stale = FALSE"
+            ).fetchone()
             return row["count"]
 
     def get_observation_count(self) -> int:
+        """Count observations backing a canonical event; unprojected rows collapse nothing."""
         with self.connection() as conn:
             row = conn.execute(
-                "SELECT COUNT(*) AS count FROM event_observations WHERE is_stale = FALSE"
+                "SELECT COUNT(*) AS count FROM event_observations "
+                "WHERE is_stale = FALSE AND event_id IS NOT NULL"
             ).fetchone()
             return row["count"]
 
@@ -994,6 +1012,7 @@ class Database:
                 "title": event.title,
                 "start": event.start_time.isoformat() if event.start_time else None,
                 "end": event.end_time.isoformat() if event.end_time else None,
+                "allDay": bool(event.is_all_day),
                 "url": f"/event/{event.id}",
                 "extendedProps": {
                     "venue": event.venue_name,

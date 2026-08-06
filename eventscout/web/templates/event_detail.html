@@ -15,6 +15,9 @@
             <h1 class="display-face text-4xl font-bold leading-[1.02] text-[#121722] sm:text-5xl">{{ event.title }}</h1>
 
             <div class="mt-6 flex flex-wrap gap-2">
+                {% if event.status in ('cancelled', 'postponed') %}
+                <span class="badge badge-{{ event.status }}">{{ event.status | capitalize }}</span>
+                {% endif %}
                 {% if event.price %}
                 <span class="badge {% if event.price == 'Free' %}badge-free{% else %}badge-neutral{% endif %}">{{ event.price }}</span>
                 {% endif %}
@@ -87,7 +90,7 @@
                             <time datetime="{{ event.start_time.isoformat() }}">{{ event.start_time.strftime('%A, %B %d, %Y') }}</time>
                         </dd>
                         <dd class="text-sm text-[#5d6573]">
-                            {{ event.start_time.strftime('%I:%M %p').lstrip('0') }}{% if event.end_time %}–{{ event.end_time.strftime('%I:%M %p').lstrip('0') }}{% endif %}
+                            {% if event.is_all_day %}All day{% else %}{{ event.start_time.strftime('%I:%M %p').lstrip('0') }}{% if event.end_time %}–{{ event.end_time.strftime('%I:%M %p').lstrip('0') }}{% endif %}{% endif %}
                         </dd>
                     </div>
                 </div>

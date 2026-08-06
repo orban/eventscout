@@ -81,7 +81,7 @@ async def index(
     events = results[:PAGE_SIZE]
     has_next = len(results) > PAGE_SIZE
     categories = db.get_categories()
-    total_count = db.get_event_count(include_inactive=False)
+    total_count = db.get_event_count()
 
     return templates.TemplateResponse(
         request=request,
@@ -149,7 +149,14 @@ async def event_detail(
 
     event = db.get_event_by_id(event_id)
     if not event:
-        return HTMLResponse("Event not found", status_code=404)
+        # Rebuilding the projection can retire an event row's id, so a bookmarked link
+        # lands here rather than on a dead end (R16).
+        return templates.TemplateResponse(
+            request=request,
+            name="not_found.html",
+            context={"request": request},
+            status_code=404,
+        )
     event_sources = db.get_event_sources(event_id)
 
     return templates.TemplateResponse(

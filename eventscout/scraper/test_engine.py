@@ -118,7 +118,7 @@ def observation_count(db: Database, source_id: int) -> int:
 
 
 def projected_titles(db: Database) -> set[str]:
-    return {event.title for event in db.get_events(EventFilters(include_inactive=True, limit=500))}
+    return {event.title for event in db.get_events(EventFilters(limit=500))}
 
 
 @pytest.mark.asyncio

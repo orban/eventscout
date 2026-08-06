@@ -392,7 +392,7 @@ def test_refresh_is_idempotent_and_updates_the_observation(tmp_path):
     assert second.event.description == "Now with details"
 
 
-def test_cancelled_observation_hides_canonical_event_by_default(tmp_path):
+def test_cancelled_observation_keeps_canonical_event_listed(tmp_path):
     db = Database(tmp_path / "events.db")
     first_source = db.get_or_create_source("First")
     second_source = db.get_or_create_source("Second")
@@ -419,10 +419,9 @@ def test_cancelled_observation_hides_canonical_event_by_default(tmp_path):
 
     assert result.status == "merged"
     assert result.event.status == "cancelled"
-    assert db.get_events() == []
     assert db.get_event_count() == 1
-    assert db.get_event_count(include_inactive=False) == 0
-    assert len(db.get_events(EventFilters(include_inactive=True))) == 1
+    listed = db.get_events()
+    assert [item.status for item in listed] == ["cancelled"]
     assert {item.status for item in db.get_event_sources(result.event.id)} == {
         "scheduled",
         "cancelled",

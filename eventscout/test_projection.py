@@ -47,7 +47,7 @@ def configs(*sources, enabled: bool = True) -> list[ProjectionSource]:
 
 
 def projected(db: Database) -> list[Event]:
-    return db.get_events(EventFilters(include_inactive=True, limit=500))
+    return db.get_events(EventFilters(limit=500))
 
 
 def event_rows(db: Database) -> list[dict]:
