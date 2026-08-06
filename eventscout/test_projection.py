@@ -6,7 +6,7 @@ from random import Random
 import pytest
 
 from eventscout.database import Database, Event, EventFilters
-from eventscout.projection import ProjectionSource, events_match, project
+from eventscout.projection import ProjectionSource, events_match, project, safe_url
 
 NOW = datetime(2026, 8, 6, 9, 0)
 
@@ -26,13 +26,13 @@ def observation(
     venue_name: str | None = "The Chapel",
     **overrides,
 ) -> Event:
+    overrides.setdefault("url", f"https://{source.key}.example/{source_event_id}")
     return Event(
         title=title,
         start_time=start_time,
         venue_name=venue_name,
         source_id=source.id,
         source_event_id=source_event_id,
-        url=f"https://{source.key}.example/{source_event_id}",
         **overrides,
     )
 
@@ -431,6 +431,78 @@ def test_equally_ranked_sources_resolve_to_the_freshest_observation(tmp_path):
     db.rebuild_projection(configs(first, second), now=NOW)
 
     assert projected(db)[0].title == "Kiasmos Live Rescheduled"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "javascript:alert(1)",
+        "JavaScript:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "vbscript:msgbox(1)",
+        "//example.com/scheme-relative",
+        "http://[malformed",
+        "",
+        None,
+    ],
+)
+def test_unsafe_relative_or_malformed_urls_are_withheld(value):
+    assert safe_url(value) is None
+
+
+@pytest.mark.parametrize("value", ["https://example.com/event", "http://example.com"])
+def test_http_and_https_urls_pass_through(value):
+    assert safe_url(value) == value
+
+
+def test_an_unsafe_url_falls_through_to_the_next_trusted_source(tmp_path):
+    db = Database(tmp_path / "events.db")
+    trusted = add_source(db, "trusted", 1)
+    backup = add_source(db, "backup", 2)
+    start = datetime(2026, 8, 12, 20, 0)
+    observe(
+        db,
+        trusted,
+        [
+            observation(
+                trusted,
+                "gig",
+                title="Kiasmos Live",
+                start_time=start,
+                url="javascript:alert(1)",
+                image_url="data:image/svg+xml,<svg onload=alert(1)>",
+            )
+        ],
+    )
+    observe(db, backup, [observation(backup, "gig", title="Kiasmos Live", start_time=start)])
+
+    db.rebuild_projection(configs(trusted, backup), now=NOW)
+
+    event = projected(db)[0]
+    assert event.url == "https://backup.example/gig"
+    assert event.image_url is None
+
+
+def test_a_cluster_with_no_safe_url_projects_an_empty_url(tmp_path):
+    db = Database(tmp_path / "events.db")
+    source = add_source(db, "solo", 1)
+    observe(
+        db,
+        source,
+        [
+            observation(
+                source,
+                "gig",
+                title="Kiasmos Live",
+                start_time=datetime(2026, 8, 12, 20, 0),
+                url="javascript:alert(1)",
+            )
+        ],
+    )
+
+    db.rebuild_projection(configs(source), now=NOW)
+
+    assert projected(db)[0].url == ""
 
 
 def test_a_live_cancellation_outranks_a_higher_priority_scheduled_observation(tmp_path):

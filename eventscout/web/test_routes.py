@@ -101,6 +101,40 @@ async def test_html_routes_and_provenance_api_render_against_real_database(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_a_javascript_url_never_reaches_a_rendered_href_or_the_json_payload(tmp_path):
+    db = Database(tmp_path / "events.db")
+    seed(
+        db,
+        [
+            observation(
+                "hostile-1",
+                title="Hostile Listing Show",
+                start_time=datetime.now() + timedelta(days=1),
+                url="javascript:alert(1)",
+                image_url="data:image/svg+xml,<svg onload=alert(1)>",
+            )
+        ],
+    )
+    event_id = db.get_events()[0].id
+    app, transport = client_for(db)
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            home = await client.get("/")
+            detail = await client.get(f"/event/{event_id}")
+            provenance = await client.get(f"/api/events/{event_id}/sources")
+
+    assert home.status_code == 200
+    assert detail.status_code == 200
+    assert "Hostile Listing Show" in detail.text
+    for page in (home, detail):
+        assert "javascript:" not in page.text
+        assert "data:image" not in page.text
+    [listing] = provenance.json()
+    assert listing["url"] == ""
+
+
+@pytest.mark.asyncio
 async def test_event_results_paginate_in_exact_fifty_event_pages(tmp_path):
     db = Database(tmp_path / "events.db")
     start = datetime.now() + timedelta(days=1)

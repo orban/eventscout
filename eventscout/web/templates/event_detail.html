@@ -66,6 +66,7 @@
 
                 <div class="mt-5 divide-y divide-[#e7e2d8] border-y border-[#e7e2d8]">
                     {% for source in event_sources %}
+                    {% if source.url %}
                     <a href="{{ source.url }}" target="_blank" rel="noopener noreferrer" class="group flex min-h-16 items-center justify-between gap-4 py-4">
                         <span>
                             <strong class="block text-sm text-[#121722] group-hover:text-[#2f55e7]">{{ source.source_name }}</strong>
@@ -73,6 +74,14 @@
                         </span>
                         <span class="text-lg text-[#2f55e7]" aria-hidden="true">↗</span>
                     </a>
+                    {% else %}
+                    <div class="flex min-h-16 items-center justify-between gap-4 py-4">
+                        <span>
+                            <strong class="block text-sm text-[#121722]">{{ source.source_name }}</strong>
+                            <span class="mt-1 block text-xs text-[#7a808b]">Last observed {{ source.last_seen.strftime('%b %d, %Y') if source.last_seen else 'recently' }}</span>
+                        </span>
+                    </div>
+                    {% endif %}
                     {% endfor %}
                 </div>
             </section>

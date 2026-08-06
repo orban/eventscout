@@ -9,7 +9,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from difflib import SequenceMatcher
-from typing import Protocol
+from typing import Any, Protocol
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from eventscout.config import settings
@@ -68,6 +68,10 @@ RESOLVED_FIELDS = (
     "price",
     "category",
 )
+
+SAFE_URL_SCHEMES = frozenset({"http", "https"})
+
+URL_FIELDS = frozenset({"url", "image_url"})
 
 
 class Occurrence(Protocol):
@@ -193,6 +197,22 @@ def normalize_url(value: str) -> str:
     return urlunsplit((parts.scheme.casefold(), host, path, urlencode(query), ""))
 
 
+def safe_url(value: str | None) -> str | None:
+    """Allow only absolute http(s) URLs through to hrefs and payloads.
+
+    Scraped pages can carry javascript:/data: URLs, which autoescaping does not
+    defuse inside an href. Everything else — including scheme-relative and
+    malformed values — is treated as absent rather than rendered.
+    """
+    if not value:
+        return None
+    try:
+        scheme = urlsplit(value).scheme
+    except ValueError:
+        return None
+    return value if scheme in SAFE_URL_SCHEMES else None
+
+
 def canonical_key(event: Occurrence) -> str:
     if not event.start_time:
         raise ValueError("event.start_time is required")
@@ -288,9 +308,13 @@ def _resolution_order(members: Sequence[Observation]) -> list[Observation]:
     )
 
 
-def _first_value(members: Sequence[Observation], name: str):
+def _first_value(members: Sequence[Observation], name: str) -> Any:
     for member in members:
         value = getattr(member, name)
+        if name in URL_FIELDS:
+            # An unsafe URL falls through to the next trusted source's value
+            # instead of blanking the field for the whole cluster.
+            value = safe_url(value)
         if value is not None and value != "":
             return value
     return None
@@ -301,6 +325,9 @@ def resolve_cluster(members: Sequence[Observation]) -> ResolvedEvent:
     anchor = members[0]
     ordered = _resolution_order(members)
     values = {name: _first_value(ordered, name) for name in RESOLVED_FIELDS}
+    # events.url is NOT NULL; when no source offers a safe URL the templates and
+    # payloads treat the empty string as "no link".
+    values["url"] = values["url"] or ""
     resolved = ResolvedEvent(
         **values,
         source_id=anchor.source_id,

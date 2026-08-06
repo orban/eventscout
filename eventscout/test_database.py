@@ -1,4 +1,5 @@
 import sqlite3
+import threading
 from datetime import datetime
 
 import pytest
@@ -412,6 +413,33 @@ def test_a_replace_inside_a_failed_transaction_leaves_the_previous_set_intact(tm
             raise RuntimeError("the projection blew up")
 
     assert set(observations(db, source.id)) == {"original"}
+
+
+def test_concurrent_first_opens_of_a_legacy_database_all_succeed(tmp_path):
+    """The advisory init lock serializes the multi-step first-open migration."""
+    path = tmp_path / "events.db"
+    write_legacy_database(path)
+    workers = 4
+    ready = threading.Barrier(workers)
+    errors: list[Exception] = []
+
+    def open_database() -> None:
+        ready.wait()
+        try:
+            Database(path)
+        except Exception as error:  # noqa: BLE001 - any failure is the finding
+            errors.append(error)
+
+    threads = [threading.Thread(target=open_database) for _ in range(workers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    db = Database(path)
+    stored = observations(db, 1)
+    assert set(stored) == {"funcheap-1"}
 
 
 def test_a_legacy_observation_table_rebuilds_and_keeps_its_rows(tmp_path):
