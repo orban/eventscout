@@ -77,11 +77,12 @@ async def index(
         date_filter=date_filter,
         page=page,
     )
-    results = db.get_events(filters)
+    with db.snapshot() as conn:
+        results = db.get_events(filters, conn=conn)
+        categories = db.get_categories(conn=conn)
+        total_count = db.get_event_count(filters.start_date, conn=conn)
     events = results[:PAGE_SIZE]
     has_next = len(results) > PAGE_SIZE
-    categories = db.get_categories()
-    total_count = db.get_event_count(filters.start_date)
 
     return templates.TemplateResponse(
         request=request,
@@ -147,7 +148,9 @@ async def event_detail(
     """Event detail page."""
     templates = get_templates(request)
 
-    event = db.get_event_by_id(event_id)
+    with db.snapshot() as conn:
+        event = db.get_event_by_id(event_id, conn=conn)
+        event_sources = db.get_event_sources(event_id, conn=conn) if event else []
     if not event:
         # Rebuilding the projection can retire an event row's id, so a bookmarked link
         # lands here rather than on a dead end (R16).
@@ -157,7 +160,6 @@ async def event_detail(
             context={"request": request},
             status_code=404,
         )
-    event_sources = db.get_event_sources(event_id)
 
     return templates.TemplateResponse(
         request=request,

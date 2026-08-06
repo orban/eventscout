@@ -6,7 +6,7 @@ import sqlite3
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from eventscout.config import settings
@@ -26,9 +26,6 @@ sqlite3.register_adapter(datetime, lambda value: value.isoformat(" "))
 sqlite3.register_converter("DATETIME", lambda raw: datetime.fromisoformat(raw.decode()))
 
 BUSY_TIMEOUT_MS = 5000
-
-# ALTER TABLE ... DROP COLUMN landed in SQLite 3.35.0.
-DROP_COLUMN_VERSION = (3, 35, 0)
 
 # Shared by the listing and its header count so the two can never drift. An all-day row is
 # stored at midnight, so comparing it at date granularity keeps it listed for the whole day
@@ -95,6 +92,8 @@ class EventSource:
     venue_name: str | None
     status: str
     last_seen: datetime | None
+    # True when this listing's source is TTL-suppressed: it recorded a success once but
+    # none within stale_after_days, so the projection no longer takes its word.
     is_stale: bool
 
 
@@ -109,20 +108,11 @@ class EventFilters:
     offset: int = 0
 
 
-SCHEMA = f"""
-CREATE TABLE IF NOT EXISTS sources (
-    id INTEGER PRIMARY KEY,
-    name TEXT UNIQUE NOT NULL,
-    key TEXT UNIQUE,
-    priority INTEGER,
-    last_scraped DATETIME,
-    last_success BOOLEAN,
-    last_success_at DATETIME,
-    events_found INTEGER DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS events (
-    id INTEGER PRIMARY KEY,
+# AUTOINCREMENT keeps freed ids from being reassigned, so a stale bookmarked
+# /event/{id} link 404s instead of rendering whichever event inherited the rowid.
+EVENTS_TABLE = f"""
+CREATE TABLE IF NOT EXISTS {{table}} (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     title TEXT NOT NULL,
     description TEXT,
     start_time DATETIME NOT NULL,
@@ -143,7 +133,22 @@ CREATE TABLE IF NOT EXISTS events (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(source_id, source_event_id)
+)
+"""
+
+SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS sources (
+    id INTEGER PRIMARY KEY,
+    name TEXT UNIQUE NOT NULL,
+    key TEXT UNIQUE,
+    priority INTEGER,
+    last_scraped DATETIME,
+    last_success BOOLEAN,
+    last_success_at DATETIME,
+    events_found INTEGER DEFAULT 0
 );
+
+{EVENTS_TABLE.format(table="events")};
 
 CREATE INDEX IF NOT EXISTS idx_events_start_time ON events(start_time);
 CREATE INDEX IF NOT EXISTS idx_events_category ON events(category);
@@ -197,7 +202,6 @@ CREATE TABLE IF NOT EXISTS {{table}} (
     is_all_day BOOLEAN DEFAULT FALSE,
     status TEXT NOT NULL DEFAULT '{STATUS_SCHEDULED}',
     last_seen DATETIME,
-    is_stale BOOLEAN DEFAULT FALSE,
     UNIQUE(source_id, source_event_id)
 )
 """
@@ -222,7 +226,7 @@ OBSERVATION_BACKFILL_COLUMNS = (
 OBSERVATION_EXTENDED_COLUMNS = (*OBSERVATION_BACKFILL_COLUMNS, "is_all_day")
 
 # Every column a source run writes, apart from the (source_id, source_event_id) conflict key
-# and the run-stamped last_seen/is_stale. Each name is an `Event` attribute except
+# and the run-stamped last_seen. Each name is an `Event` attribute except
 # normalized_url, which `_observation_values` derives.
 OBSERVATION_WRITE_COLUMNS = (
     "url",
@@ -244,12 +248,11 @@ OBSERVATION_WRITE_COLUMNS = (
 
 OBSERVATION_UPSERT = f"""
 INSERT INTO event_observations (
-    source_id, source_event_id, {", ".join(OBSERVATION_WRITE_COLUMNS)}, last_seen, is_stale
-) VALUES (?, ?, {", ".join("?" * len(OBSERVATION_WRITE_COLUMNS))}, ?, FALSE)
+    source_id, source_event_id, {", ".join(OBSERVATION_WRITE_COLUMNS)}, last_seen
+) VALUES (?, ?, {", ".join("?" * len(OBSERVATION_WRITE_COLUMNS))}, ?)
 ON CONFLICT(source_id, source_event_id) DO UPDATE SET
     {", ".join(f"{column} = excluded.{column}" for column in OBSERVATION_WRITE_COLUMNS)},
-    last_seen = excluded.last_seen,
-    is_stale = FALSE
+    last_seen = excluded.last_seen
 """
 
 
@@ -336,6 +339,28 @@ class Database:
         finally:
             conn.close()
 
+    @contextmanager
+    def snapshot(self) -> Iterator[sqlite3.Connection]:
+        """A read connection pinned to one WAL snapshot.
+
+        Bare SELECTs run in autocommit, so consecutive queries on one connection can
+        still straddle a projection commit; the explicit BEGIN makes the first read
+        take a snapshot that holds until the context closes. Pass the connection to
+        the read accessors so a logical read reports one consistent state.
+        """
+        with self.connection() as conn:
+            conn.execute("BEGIN")
+            yield conn
+
+    @contextmanager
+    def _read_conn(self, conn: sqlite3.Connection | None) -> Iterator[sqlite3.Connection]:
+        """Reuse the caller's connection when given one; open a fresh one otherwise."""
+        if conn is not None:
+            yield conn
+            return
+        with self.connection() as fresh:
+            yield fresh
+
     def _init_schema(self) -> None:
         with self.connection() as conn:
             migrated = False
@@ -352,22 +377,9 @@ class Database:
             if columns and "is_all_day" not in columns:
                 conn.execute("ALTER TABLE events ADD COLUMN is_all_day BOOLEAN DEFAULT FALSE")
                 migrated = True
-            if "is_stale" in columns:
-                # Staleness lives on the observation now; the projection never wrote this
-                # column. Its old index has to go first — SQLite will not drop an indexed
-                # column — and no trigger or view reads it.
-                conn.execute("DROP INDEX IF EXISTS idx_events_is_stale")
-                if sqlite3.sqlite_version_info >= DROP_COLUMN_VERSION:
-                    conn.execute("ALTER TABLE events DROP COLUMN is_stale")
-                    migrated = True
-                else:
-                    # Nothing reads the column, so leaving it costs a little space and no
-                    # correctness. `migrated` stays put: this branch runs on every open
-                    # under an old SQLite, and it must not re-trigger the one-shot backfill.
-                    logger.warning(
-                        "SQLite %s predates DROP COLUMN; events.is_stale stays orphaned",
-                        sqlite3.sqlite_version,
-                    )
+            # A leftover events.is_stale column needs no DROP COLUMN of its own: any
+            # table still carrying it predates AUTOINCREMENT, so the events rebuild
+            # below copies through a fresh table that simply omits it (index included).
             conn.executescript(SCHEMA)
             conn.execute(OBSERVATIONS_TABLE.format(table="event_observations"))
             source_columns = {
@@ -396,6 +408,12 @@ class Database:
             if self._observations_need_rebuild(conn):
                 self._rebuild_observations(conn)
                 migrated = True
+            # After the observations rebuild: a legacy observations table still carries
+            # an ON DELETE CASCADE reference to events, and dropping events under it
+            # would cascade the implicit DELETE straight through the observations.
+            if self._events_need_autoincrement(conn):
+                self._rebuild_events(conn)
+                migrated = True
             conn.executescript(OBSERVATION_INDEXES)
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_events_canonical_key ON events(canonical_key)"
@@ -421,12 +439,44 @@ class Database:
         columns = {row["name"]: row for row in info}
         if any(column not in columns for column in OBSERVATION_EXTENDED_COLUMNS):
             return True
+        if "is_stale" in columns:
+            # Dead column no run ever set TRUE; the copy through the fresh table sheds it.
+            return True
         if columns["event_id"]["notnull"]:
             return True
         return any(
             row["table"] == "events"
             for row in conn.execute("PRAGMA foreign_key_list(event_observations)").fetchall()
         )
+
+    def _events_need_autoincrement(self, conn: sqlite3.Connection) -> bool:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'events'"
+        ).fetchone()
+        return bool(row) and "AUTOINCREMENT" not in row["sql"].upper()
+
+    def _rebuild_events(self, conn: sqlite3.Connection) -> None:
+        """Copy events through a fresh AUTOINCREMENT table, keeping every existing id.
+
+        Inserting the old rows with explicit ids seeds sqlite_sequence at the current
+        maximum, so ids freed after this migration are never handed out again. The old
+        table is dropped only once the copy lands; its FTS triggers and indexes go down
+        with it, so the schema script re-runs to restore them before the FTS rebuild.
+        """
+        legacy_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(events)").fetchall()
+        }
+        conn.execute("DROP TABLE IF EXISTS events_rebuilt")
+        conn.execute(EVENTS_TABLE.format(table="events_rebuilt"))
+        shared = ", ".join(
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(events_rebuilt)").fetchall()
+            if row["name"] in legacy_columns
+        )
+        conn.execute(f"INSERT INTO events_rebuilt ({shared}) SELECT {shared} FROM events")
+        conn.execute("DROP TABLE events")
+        conn.execute("ALTER TABLE events_rebuilt RENAME TO events")
+        conn.executescript(SCHEMA)
 
     def _rebuild_observations(self, conn: sqlite3.Connection) -> None:
         """SQLite cannot drop a column constraint in place, so copy through a fresh table.
@@ -515,11 +565,21 @@ class Database:
         with self.connection() as conn:
             row = conn.execute("SELECT id FROM sources WHERE key = ?", (key,)).fetchone()
             if not row:
-                legacy = conn.execute(
-                    "SELECT id FROM sources WHERE key IS NULL AND name = ?", (display_name,)
+                named = conn.execute(
+                    "SELECT id, key FROM sources WHERE name = ?", (display_name,)
                 ).fetchone()
-                if legacy:
-                    conn.execute("UPDATE sources SET key = ? WHERE id = ?", (key, legacy["id"]))
+                if named:
+                    # Adopt the same-name row instead of tripping UNIQUE(name): a NULL
+                    # key predates keys, a different key means the yaml key changed;
+                    # either way the row keeps its id, observations, and history.
+                    if named["key"] is not None:
+                        logger.warning(
+                            "source %r rekeyed from %r to %r; keeping the existing row",
+                            display_name,
+                            named["key"],
+                            key,
+                        )
+                    conn.execute("UPDATE sources SET key = ? WHERE id = ?", (key, named["id"]))
                 else:
                     conn.execute(
                         "INSERT INTO sources (key, name) VALUES (?, ?)", (key, display_name)
@@ -636,11 +696,14 @@ class Database:
         ).fetchone()
         return _row_to_event(row)
 
-    def get_event_sources(self, event_id: int) -> list[EventSource]:
-        with self.connection() as conn:
+    def get_event_sources(
+        self, event_id: int, conn: sqlite3.Connection | None = None
+    ) -> list[EventSource]:
+        with self._read_conn(conn) as conn:
             rows = conn.execute(
                 """
-                SELECT observation.*, sources.name AS source_name
+                SELECT observation.*, sources.name AS source_name,
+                       sources.last_success_at AS source_last_success_at
                 FROM event_observations observation
                 JOIN sources ON sources.id = observation.source_id
                 WHERE observation.event_id = ?
@@ -648,6 +711,9 @@ class Database:
                 """,
                 (event_id,),
             ).fetchall()
+        # Mirrors the projection's TTL suppression: a recorded-but-old success marks the
+        # source stale; a source that never recorded one predates the timestamp.
+        stale_cutoff = datetime.now() - timedelta(days=settings.stale_after_days)
         return [
             EventSource(
                 id=row["id"],
@@ -663,12 +729,17 @@ class Database:
                 venue_name=row["venue_name"],
                 status=row["status"],
                 last_seen=parse_datetime(row["last_seen"]),
-                is_stale=bool(row["is_stale"]),
+                is_stale=(
+                    (last_success := parse_datetime(row["source_last_success_at"])) is not None
+                    and last_success < stale_cutoff
+                ),
             )
             for row in rows
         ]
 
-    def get_events(self, filters: EventFilters | None = None) -> list[Event]:
+    def get_events(
+        self, filters: EventFilters | None = None, conn: sqlite3.Connection | None = None
+    ) -> list[Event]:
         filters = filters or EventFilters()
         conditions: list[str] = []
         params: list = []
@@ -699,7 +770,7 @@ class Database:
 
         where = " AND ".join(conditions) if conditions else "1=1"
         params.extend([filters.limit, filters.offset])
-        with self.connection() as conn:
+        with self._read_conn(conn) as conn:
             rows = conn.execute(
                 f"""
                 SELECT events.*,
@@ -717,13 +788,15 @@ class Database:
             ).fetchall()
         return [_row_to_event(row) for row in rows]
 
-    def get_event_by_id(self, event_id: int) -> Event | None:
-        with self.connection() as conn:
+    def get_event_by_id(
+        self, event_id: int, conn: sqlite3.Connection | None = None
+    ) -> Event | None:
+        with self._read_conn(conn) as conn:
             row = conn.execute("SELECT id FROM events WHERE id = ?", (event_id,)).fetchone()
             return self._get_event_with_sources(conn, event_id) if row else None
 
-    def get_categories(self) -> list[str]:
-        with self.connection() as conn:
+    def get_categories(self, conn: sqlite3.Connection | None = None) -> list[str]:
+        with self._read_conn(conn) as conn:
             rows = conn.execute(
                 """
                 SELECT DISTINCT category FROM events
@@ -733,7 +806,9 @@ class Database:
             ).fetchall()
         return [row["category"] for row in rows]
 
-    def get_event_count(self, start_date: datetime | None = None) -> int:
+    def get_event_count(
+        self, start_date: datetime | None = None, conn: sqlite3.Connection | None = None
+    ) -> int:
         """Count listable events on `get_events`' own semantics, sharing its date bound.
 
         Callers that pass the same `start_date` they listed with get a header count that
@@ -741,21 +816,22 @@ class Database:
         """
         where = f"WHERE {START_DATE_CONDITION}" if start_date else ""
         params = [start_date, start_date] if start_date else []
-        with self.connection() as conn:
+        with self._read_conn(conn) as conn:
             row = conn.execute(f"SELECT COUNT(*) AS count FROM events {where}", params).fetchone()
             return row["count"]
 
-    def get_observation_count(self) -> int:
+    def get_observation_count(self, conn: sqlite3.Connection | None = None) -> int:
         """Count observations backing a canonical event; unprojected rows collapse nothing."""
-        with self.connection() as conn:
+        with self._read_conn(conn) as conn:
             row = conn.execute(
                 "SELECT COUNT(*) AS count FROM event_observations WHERE event_id IS NOT NULL"
             ).fetchone()
             return row["count"]
 
     def get_deduplication_stats(self) -> dict[str, int]:
-        events = self.get_event_count()
-        observations = self.get_observation_count()
+        with self.snapshot() as conn:
+            events = self.get_event_count(conn=conn)
+            observations = self.get_observation_count(conn=conn)
         return {
             "canonical_events": events,
             "source_observations": observations,

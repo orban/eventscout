@@ -4,20 +4,9 @@ import pytest
 from bs4 import BeautifulSoup
 from httpx import ASGITransport, AsyncClient
 
+from eventscout.conftest import make_event, observe, project_all
 from eventscout.database import Database, Event
-from eventscout.projection import ProjectionSource, project
 from eventscout.web.app import create_app
-
-
-def observation(source_event_id: str, *, title: str, **overrides) -> Event:
-    """One source listing; `seed` attaches it to the source it replaces observations for."""
-    return Event(
-        title=title,
-        venue_name=overrides.pop("venue_name", "The Test Venue"),
-        url=overrides.pop("url", f"https://example.com/{source_event_id}"),
-        source_event_id=source_event_id,
-        **overrides,
-    )
 
 
 def seed(db: Database, events: list[Event], *, key: str = "test", name: str = "Test Source"):
@@ -26,13 +15,8 @@ def seed(db: Database, events: list[Event], *, key: str = "test", name: str = "T
     for event in events:
         event.source_id = source.id
     now = datetime.now()
-    configs = [
-        ProjectionSource(key=item.key, priority=item.priority or 1) for item in db.get_all_sources()
-    ]
-    with db.connection(immediate=True) as conn:
-        db.record_source_run(conn, source.id, True, len(events), now)
-        db.replace_source_observations(conn, source.id, events, now)
-        project(conn, configs, now)
+    observe(db, source, events, now=now, record_stats=True)
+    project_all(db, *db.get_all_sources(), now=now)
     return source
 
 
@@ -48,8 +32,8 @@ async def test_html_routes_and_provenance_api_render_against_real_database(tmp_p
     seed(
         db,
         [
-            observation(
-                "http-show-1",
+            make_event(
+                source_event_id="http-show-1",
                 title="HTTP Behavior Show",
                 start_time=datetime.now() + timedelta(days=1),
                 venue_address="1 Test Street, San Francisco, CA",
@@ -106,8 +90,8 @@ async def test_a_javascript_url_never_reaches_a_rendered_href_or_the_json_payloa
     seed(
         db,
         [
-            observation(
-                "hostile-1",
+            make_event(
+                source_event_id="hostile-1",
                 title="Hostile Listing Show",
                 start_time=datetime.now() + timedelta(days=1),
                 url="javascript:alert(1)",
@@ -141,8 +125,8 @@ async def test_event_results_paginate_in_exact_fifty_event_pages(tmp_path):
     seed(
         db,
         [
-            observation(
-                f"paged-{index}",
+            make_event(
+                source_event_id=f"paged-{index}",
                 title=f"Paged Event {index:02d}",
                 start_time=start + timedelta(hours=index * 2),
                 venue_name="Pagination Hall",
@@ -180,8 +164,8 @@ async def test_search_terms_that_are_fts_syntax_do_not_crash_the_listing(tmp_pat
     seed(
         db,
         [
-            observation(
-                "rock-show",
+            make_event(
+                source_event_id="rock-show",
                 title="Don't Stop the Rock-n-Roll",
                 start_time=datetime.now() + timedelta(days=1),
             )
@@ -204,14 +188,14 @@ async def test_cancelled_event_stays_visible_until_its_date_passes(tmp_path):
     seed(
         db,
         [
-            observation(
-                "cancelled-upcoming",
+            make_event(
+                source_event_id="cancelled-upcoming",
                 title="Cancelled Warehouse Party",
                 start_time=datetime.now() + timedelta(days=1),
                 status="cancelled",
             ),
-            observation(
-                "cancelled-past",
+            make_event(
+                source_event_id="cancelled-past",
                 title="Cancelled Last Week Gig",
                 start_time=datetime.now() - timedelta(days=3),
                 venue_name="Old Hall",
@@ -247,15 +231,15 @@ async def test_index_header_count_matches_the_listed_events(tmp_path):
     seed(
         db,
         [
-            observation("live-1", title="Scheduled One", start_time=start),
-            observation(
-                "live-2",
+            make_event(source_event_id="live-1", title="Scheduled One", start_time=start),
+            make_event(
+                source_event_id="live-2",
                 title="Scheduled Two",
                 start_time=start + timedelta(hours=3),
                 venue_name="Second Venue",
             ),
-            observation(
-                "off-1",
+            make_event(
+                source_event_id="off-1",
                 title="Called Off Show",
                 start_time=start + timedelta(hours=6),
                 venue_name="Third Venue",
@@ -263,8 +247,8 @@ async def test_index_header_count_matches_the_listed_events(tmp_path):
             ),
             # Projected and stored, but behind the default "upcoming" filter: the header
             # count has to drop it exactly as the listing does.
-            observation(
-                "past-1",
+            make_event(
+                source_event_id="past-1",
                 title="Last Week Gig",
                 start_time=datetime.now() - timedelta(days=3),
                 venue_name="Old Hall",
@@ -294,8 +278,8 @@ async def test_all_day_event_renders_all_day_and_flags_the_calendar_feed(tmp_pat
     seed(
         db,
         [
-            observation(
-                "all-day-fair",
+            make_event(
+                source_event_id="all-day-fair",
                 title="Neighborhood Street Fair",
                 start_time=tomorrow,
                 is_all_day=True,
@@ -326,15 +310,15 @@ async def test_an_all_day_event_stays_listed_after_its_midnight_start(tmp_path):
     seed(
         db,
         [
-            observation(
-                "all-day-today",
+            make_event(
+                source_event_id="all-day-today",
                 title="Street Fair Today",
                 start_time=today,
                 is_all_day=True,
             ),
             # Control: same instant, but a timed event, so the day is genuinely over for it.
-            observation(
-                "timed-at-midnight",
+            make_event(
+                source_event_id="timed-at-midnight",
                 title="Midnight Timed Set",
                 start_time=today,
                 venue_name="Morning Hall",

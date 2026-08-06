@@ -5,52 +5,9 @@ from random import Random
 
 import pytest
 
+from eventscout.conftest import NOW, add_source, configs, make_event, observe, projected
 from eventscout.database import Database, Event, EventFilters
-from eventscout.projection import ProjectionSource, events_match, project, safe_url
-
-NOW = datetime(2026, 8, 6, 9, 0)
-
-
-def add_source(db: Database, key: str, priority: int, succeeded_at: datetime = NOW):
-    source = db.get_or_create_source(key, key.title(), priority=priority)
-    db.update_source_stats(source.id, success=True, events_found=1, now=succeeded_at)
-    return db.get_or_create_source(key, key.title(), priority=priority)
-
-
-def observation(
-    source,
-    source_event_id: str,
-    *,
-    title: str,
-    start_time: datetime,
-    venue_name: str | None = "The Chapel",
-    **overrides,
-) -> Event:
-    overrides.setdefault("url", f"https://{source.key}.example/{source_event_id}")
-    return Event(
-        title=title,
-        start_time=start_time,
-        venue_name=venue_name,
-        source_id=source.id,
-        source_event_id=source_event_id,
-        **overrides,
-    )
-
-
-def observe(db: Database, source, events: list[Event], now: datetime = NOW) -> None:
-    with db.connection(immediate=True) as conn:
-        db.replace_source_observations(conn, source.id, events, now=now)
-
-
-def configs(*sources, enabled: bool = True) -> list[ProjectionSource]:
-    return [
-        ProjectionSource(key=source.key, priority=source.priority, enabled=enabled)
-        for source in sources
-    ]
-
-
-def projected(db: Database) -> list[Event]:
-    return db.get_events(EventFilters(limit=500))
+from eventscout.projection import events_match, project, safe_url
 
 
 def event_rows(db: Database) -> list[dict]:
@@ -73,14 +30,14 @@ def build_scenario(db: Database):
         (
             alpha,
             [
-                observation(
+                make_event(
                     alpha,
                     "kiasmos",
                     title="Kiasmos Live",
                     start_time=datetime(2026, 8, 12, 20, 0),
                     venue_name="The Midway",
                 ),
-                observation(
+                make_event(
                     alpha,
                     "poetry",
                     title="Poetry Slam",
@@ -92,14 +49,14 @@ def build_scenario(db: Database):
         (
             beta,
             [
-                observation(
+                make_event(
                     beta,
                     "kiasmos",
                     title="Kiasmos Live!",
                     start_time=datetime(2026, 8, 12, 20, 30),
                     venue_name="Envelop at The Midway",
                 ),
-                observation(
+                make_event(
                     beta,
                     "market",
                     title="Night Market",
@@ -111,14 +68,14 @@ def build_scenario(db: Database):
         (
             gamma,
             [
-                observation(
+                make_event(
                     gamma,
                     "market",
                     title="Night Market",
                     start_time=datetime(2026, 8, 14, 18, 0),
                     venue_name="Mission Bazaar",
                 ),
-                observation(
+                make_event(
                     gamma,
                     "film",
                     title="Film Night",
@@ -171,10 +128,8 @@ def test_two_observations_from_one_source_never_merge(tmp_path):
         db,
         source,
         [
-            observation(source, "first", title="Open Mic", start_time=datetime(2026, 8, 12, 19, 0)),
-            observation(
-                source, "second", title="Open Mic", start_time=datetime(2026, 8, 12, 19, 0)
-            ),
+            make_event(source, "first", title="Open Mic", start_time=datetime(2026, 8, 12, 19, 0)),
+            make_event(source, "second", title="Open Mic", start_time=datetime(2026, 8, 12, 19, 0)),
         ],
     )
 
@@ -191,14 +146,14 @@ def test_a_bridging_source_cannot_merge_two_observations_of_one_source(tmp_path)
         db,
         alpha,
         [
-            observation(alpha, "early", title="Open Mic", start_time=datetime(2026, 8, 12, 20, 0)),
-            observation(alpha, "late", title="Open Mic", start_time=datetime(2026, 8, 12, 21, 0)),
+            make_event(alpha, "early", title="Open Mic", start_time=datetime(2026, 8, 12, 20, 0)),
+            make_event(alpha, "late", title="Open Mic", start_time=datetime(2026, 8, 12, 21, 0)),
         ],
     )
     observe(
         db,
         beta,
-        [observation(beta, "bridge", title="Open Mic", start_time=datetime(2026, 8, 12, 20, 30))],
+        [make_event(beta, "bridge", title="Open Mic", start_time=datetime(2026, 8, 12, 20, 30))],
     )
 
     db.rebuild_projection(configs(alpha, beta), now=NOW)
@@ -216,7 +171,7 @@ def test_the_same_title_at_two_venues_stays_two_events(tmp_path):
         db,
         alpha,
         [
-            observation(
+            make_event(
                 alpha,
                 "one",
                 title="Open Mic Night",
@@ -229,7 +184,7 @@ def test_the_same_title_at_two_venues_stays_two_events(tmp_path):
         db,
         beta,
         [
-            observation(
+            make_event(
                 beta,
                 "two",
                 title="Open Mic Night",
@@ -253,7 +208,7 @@ def test_two_showtimes_of_one_run_stay_two_events(tmp_path):
             db,
             source,
             [
-                observation(
+                make_event(
                     source,
                     source_event_id,
                     title="Kiasmos - II Reworked",
@@ -277,7 +232,7 @@ def test_the_source_filter_matches_every_source_backing_a_merged_event(tmp_path)
             db,
             source,
             [
-                observation(
+                make_event(
                     source,
                     "shared",
                     title="Shared Event",
@@ -302,7 +257,7 @@ def test_a_rescrape_with_changed_fields_updates_the_canonical_row(tmp_path):
     observe(
         db,
         source,
-        [observation(source, "one", title="Kiasmos Live", start_time=datetime(2026, 8, 12, 20, 0))],
+        [make_event(source, "one", title="Kiasmos Live", start_time=datetime(2026, 8, 12, 20, 0))],
     )
     db.rebuild_projection(configs(source), now=NOW)
     original_id = projected(db)[0].id
@@ -311,7 +266,7 @@ def test_a_rescrape_with_changed_fields_updates_the_canonical_row(tmp_path):
         db,
         source,
         [
-            observation(
+            make_event(
                 source,
                 "one",
                 title="Kiasmos Live (Rescheduled)",
@@ -338,7 +293,7 @@ def test_the_higher_priority_source_wins_each_conflicting_field(tmp_path):
         db,
         trusted,
         [
-            observation(
+            make_event(
                 trusted,
                 "one",
                 title="Kiasmos Live",
@@ -351,7 +306,7 @@ def test_the_higher_priority_source_wins_each_conflicting_field(tmp_path):
         db,
         other,
         [
-            observation(
+            make_event(
                 other,
                 "one",
                 title="Kiasmos Live Tour",
@@ -376,17 +331,13 @@ def test_a_field_the_trusted_source_omits_falls_through_to_a_lower_priority_sour
     observe(
         db,
         trusted,
-        [
-            observation(
-                trusted, "one", title="Kiasmos Live", start_time=datetime(2026, 8, 12, 20, 0)
-            )
-        ],
+        [make_event(trusted, "one", title="Kiasmos Live", start_time=datetime(2026, 8, 12, 20, 0))],
     )
     observe(
         db,
         other,
         [
-            observation(
+            make_event(
                 other,
                 "one",
                 title="Kiasmos Live",
@@ -411,14 +362,14 @@ def test_equally_ranked_sources_resolve_to_the_freshest_observation(tmp_path):
     observe(
         db,
         first,
-        [observation(first, "one", title="Kiasmos Live", start_time=datetime(2026, 8, 12, 20, 0))],
+        [make_event(first, "one", title="Kiasmos Live", start_time=datetime(2026, 8, 12, 20, 0))],
         now=NOW - timedelta(days=2),
     )
     observe(
         db,
         second,
         [
-            observation(
+            make_event(
                 second,
                 "one",
                 title="Kiasmos Live Rescheduled",
@@ -464,7 +415,7 @@ def test_an_unsafe_url_falls_through_to_the_next_trusted_source(tmp_path):
         db,
         trusted,
         [
-            observation(
+            make_event(
                 trusted,
                 "gig",
                 title="Kiasmos Live",
@@ -474,13 +425,42 @@ def test_an_unsafe_url_falls_through_to_the_next_trusted_source(tmp_path):
             )
         ],
     )
-    observe(db, backup, [observation(backup, "gig", title="Kiasmos Live", start_time=start)])
+    observe(db, backup, [make_event(backup, "gig", title="Kiasmos Live", start_time=start)])
 
     db.rebuild_projection(configs(trusted, backup), now=NOW)
 
     event = projected(db)[0]
     assert event.url == "https://backup.example/gig"
     assert event.image_url is None
+
+
+def test_projection_churn_never_reassigns_a_freed_event_id(tmp_path):
+    """A retired event's id must not resurface on an unrelated event (stale links 404)."""
+    db = Database(tmp_path / "events.db")
+    source = add_source(db, "solo", 1)
+    observe(
+        db,
+        source,
+        [make_event(source, "first", title="First Show", start_time=datetime(2026, 8, 12, 20, 0))],
+    )
+    db.rebuild_projection(configs(source), now=NOW)
+    [first] = projected(db)
+
+    observe(
+        db,
+        source,
+        [
+            make_event(
+                source, "second", title="Second Show", start_time=datetime(2026, 8, 13, 20, 0)
+            )
+        ],
+    )
+    db.rebuild_projection(configs(source), now=NOW)
+
+    [second] = projected(db)
+    assert second.title == "Second Show"
+    assert second.id != first.id
+    assert db.get_event_by_id(first.id) is None
 
 
 def test_a_cluster_with_no_safe_url_projects_an_empty_url(tmp_path):
@@ -490,7 +470,7 @@ def test_a_cluster_with_no_safe_url_projects_an_empty_url(tmp_path):
         db,
         source,
         [
-            observation(
+            make_event(
                 source,
                 "gig",
                 title="Kiasmos Live",
@@ -512,13 +492,13 @@ def test_a_live_cancellation_outranks_a_higher_priority_scheduled_observation(tm
     observe(
         db,
         trusted,
-        [observation(trusted, "zayn", title="ZAYN", start_time=datetime(2026, 8, 28, 20, 0))],
+        [make_event(trusted, "zayn", title="ZAYN", start_time=datetime(2026, 8, 28, 20, 0))],
     )
     observe(
         db,
         venue,
         [
-            observation(
+            make_event(
                 venue,
                 "zayn",
                 title="ZAYN",
@@ -546,13 +526,13 @@ def test_a_retired_source_contributes_nothing_until_it_is_restored(tmp_path):
     observe(
         db,
         alpha,
-        [observation(alpha, "one", title="Kept Show", start_time=datetime(2026, 8, 12, 20, 0))],
+        [make_event(alpha, "one", title="Kept Show", start_time=datetime(2026, 8, 12, 20, 0))],
     )
     observe(
         db,
         beta,
         [
-            observation(
+            make_event(
                 beta,
                 "one",
                 title="Retired Show",
@@ -579,13 +559,13 @@ def test_a_source_past_its_success_ttl_is_suppressed_until_it_succeeds_again(tmp
     observe(
         db,
         alpha,
-        [observation(alpha, "one", title="Fresh Show", start_time=datetime(2026, 8, 12, 20, 0))],
+        [make_event(alpha, "one", title="Fresh Show", start_time=datetime(2026, 8, 12, 20, 0))],
     )
     observe(
         db,
         stalled,
         [
-            observation(
+            make_event(
                 stalled,
                 "one",
                 title="Ghost Show",
@@ -611,10 +591,10 @@ def test_a_past_event_stays_projected_once_it_leaves_the_latest_run(tmp_path):
         db,
         source,
         [
-            observation(
+            make_event(
                 source, "past", title="Last Week's Show", start_time=datetime(2026, 8, 1, 20, 0)
             ),
-            observation(
+            make_event(
                 source,
                 "upcoming",
                 title="Next Week's Show",
@@ -638,10 +618,10 @@ def test_an_event_past_the_retention_window_is_pruned_with_its_observations(tmp_
         db,
         source,
         [
-            observation(
+            make_event(
                 source, "ancient", title="Ancient Show", start_time=datetime(2026, 6, 1, 20, 0)
             ),
-            observation(
+            make_event(
                 source,
                 "upcoming",
                 title="Next Week's Show",
@@ -709,7 +689,7 @@ def test_a_cross_source_merge_reports_both_sources(tmp_path):
         db,
         station,
         [
-            observation(
+            make_event(
                 station,
                 "one",
                 title="Charles Wesley Godwin",
@@ -722,7 +702,7 @@ def test_a_cross_source_merge_reports_both_sources(tmp_path):
         db,
         dothebay,
         [
-            observation(
+            make_event(
                 dothebay,
                 "one",
                 title="Charles Wesley Godwin!",
@@ -750,7 +730,7 @@ def test_projected_titles_are_searchable_until_their_cluster_disappears(tmp_path
         db,
         source,
         [
-            observation(
+            make_event(
                 source, "one", title="Zephyr Quartet", start_time=datetime(2026, 8, 12, 20, 0)
             )
         ],
@@ -825,7 +805,7 @@ def test_a_cluster_resolve_failure_logs_its_observation_and_source_context(tmp_p
     observe(
         db,
         source,
-        [observation(source, "one", title="Kiasmos Live", start_time=datetime(2026, 8, 12, 20, 0))],
+        [make_event(source, "one", title="Kiasmos Live", start_time=datetime(2026, 8, 12, 20, 0))],
     )
     observation_id = stored_observations(db)[(source.id, "one")]["id"]
 

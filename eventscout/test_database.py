@@ -1,64 +1,13 @@
+import logging
 import sqlite3
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 
 from eventscout import database
-from eventscout.database import Database, Event
-from eventscout.projection import ProjectionSource
-
-NOW = datetime(2026, 8, 6, 9, 0)
-
-
-def make_event(
-    *,
-    title: str,
-    start_time: datetime,
-    venue_name: str,
-    source_id: int,
-    source_event_id: str,
-    url: str,
-    description: str | None = None,
-    status: str = "scheduled",
-    end_time: datetime | None = None,
-    is_all_day: bool = False,
-) -> Event:
-    return Event(
-        title=title,
-        start_time=start_time,
-        venue_name=venue_name,
-        source_id=source_id,
-        source_event_id=source_event_id,
-        url=url,
-        description=description,
-        category="Music",
-        status=status,
-        end_time=end_time,
-        is_all_day=is_all_day,
-    )
-
-
-def observations(db: Database, source_id: int) -> dict[str, sqlite3.Row]:
-    with db.connection() as conn:
-        rows = conn.execute(
-            "SELECT * FROM event_observations WHERE source_id = ?", (source_id,)
-        ).fetchall()
-    return {row["source_event_id"]: row for row in rows}
-
-
-def observe(db: Database, source, events: list[Event], now: datetime = NOW) -> None:
-    """Seed the way the scraper does: replace the source's set inside one transaction."""
-    with db.connection(immediate=True) as conn:
-        db.record_source_run(conn, source.id, success=True, events_found=len(events), now=now)
-        db.replace_source_observations(conn, source.id, events, now=now)
-
-
-def project_all(db: Database, *sources, now: datetime = NOW) -> int:
-    configs = [
-        ProjectionSource(key=source.key, priority=source.priority or 1) for source in sources
-    ]
-    return db.rebuild_projection(configs, now=now)
+from eventscout.conftest import NOW, make_event, observations, observe, project_all
+from eventscout.database import Database
 
 
 def write_legacy_database(path) -> None:
@@ -263,6 +212,19 @@ def test_a_renamed_source_keeps_its_row_when_the_key_is_unchanged(tmp_path):
     assert len(db.get_all_sources()) == 1
 
 
+def test_a_rekeyed_source_with_the_same_display_name_adopts_the_row(tmp_path, caplog):
+    db = Database(tmp_path / "events.db")
+    original = db.get_or_create_source("funcheap", "SF Funcheap", priority=3)
+
+    with caplog.at_level(logging.WARNING, logger="eventscout.database"):
+        rekeyed = db.get_or_create_source("sf-funcheap", "SF Funcheap", priority=3)
+
+    assert rekeyed.id == original.id
+    assert rekeyed.key == "sf-funcheap"
+    assert len(db.get_all_sources()) == 1
+    assert "rekeyed" in caplog.text
+
+
 def test_a_database_predating_source_keys_migrates_and_adopts_by_display_name(tmp_path):
     path = tmp_path / "events.db"
     legacy = sqlite3.connect(path)
@@ -415,6 +377,175 @@ def test_a_replace_inside_a_failed_transaction_leaves_the_previous_set_intact(tm
     assert set(observations(db, source.id)) == {"original"}
 
 
+def test_two_writers_contending_for_the_write_lock_both_commit(tmp_path):
+    """BEGIN IMMEDIATE under busy_timeout must queue, not fail, behind a held write lock."""
+    db = Database(tmp_path / "events.db")
+    source = db.get_or_create_source("solo", "Solo Source", priority=1)
+    held = make_event(
+        title="Held Show",
+        start_time=datetime(2026, 8, 12, 20, 0),
+        venue_name="Venue One",
+        source_id=source.id,
+        source_event_id="held",
+        url="https://solo.example/held",
+    )
+    second = make_event(
+        title="Second Show",
+        start_time=datetime(2026, 8, 13, 20, 0),
+        venue_name="Venue Two",
+        source_id=source.id,
+        source_event_id="second",
+        url="https://solo.example/second",
+    )
+    lock_held = threading.Event()
+    release = threading.Event()
+    errors: list[Exception] = []
+
+    def hold_the_write_lock() -> None:
+        try:
+            with db.connection(immediate=True) as conn:
+                db.replace_source_observations(conn, source.id, [held], now=NOW)
+                lock_held.set()
+                release.wait(timeout=10)
+        except Exception as error:  # noqa: BLE001 - any failure is the finding
+            errors.append(error)
+            lock_held.set()
+
+    holder = threading.Thread(target=hold_the_write_lock)
+    holder.start()
+    assert lock_held.wait(timeout=10)
+    # Let go of the lock shortly after the second writer starts blocking on it.
+    threading.Timer(0.3, release.set).start()
+    with db.connection(immediate=True) as conn:
+        db.replace_source_observations(conn, source.id, [held, second], now=NOW)
+    holder.join(timeout=10)
+
+    assert errors == []
+    assert set(observations(db, source.id)) == {"held", "second"}
+
+
+def test_an_interrupted_observation_rebuild_recovers_on_the_next_open(tmp_path):
+    """A crash between create-copy and drop-rename leaves the original authoritative."""
+    path = tmp_path / "events.db"
+    write_legacy_database(path)
+    torn = sqlite3.connect(path)
+    torn.execute("CREATE TABLE event_observations_rebuilt (id INTEGER PRIMARY KEY)")
+    torn.commit()
+    torn.close()
+
+    db = Database(path)
+
+    stored = observations(db, 1)
+    assert set(stored) == {"funcheap-1"}
+    assert stored["funcheap-1"]["title"] == "Warehouse Party"
+
+
+def test_an_interrupted_events_rebuild_recovers_on_the_next_open(tmp_path):
+    path = tmp_path / "events.db"
+    write_legacy_database(path)
+    torn = sqlite3.connect(path)
+    torn.execute("CREATE TABLE events_rebuilt (id INTEGER PRIMARY KEY)")
+    torn.commit()
+    torn.close()
+
+    db = Database(path)
+
+    with db.connection() as conn:
+        titles = [row["title"] for row in conn.execute("SELECT title FROM events").fetchall()]
+    assert titles == ["Warehouse Party"]
+
+
+def test_a_snapshot_read_does_not_see_a_projection_that_commits_midway(tmp_path):
+    db = Database(tmp_path / "events.db")
+    source = db.get_or_create_source("solo", "Solo Source", priority=1)
+    first = make_event(
+        title="First Show",
+        start_time=datetime(2026, 8, 12, 20, 0),
+        venue_name="Venue One",
+        source_id=source.id,
+        source_event_id="one",
+        url="https://solo.example/one",
+    )
+    second = make_event(
+        title="Second Show",
+        start_time=datetime(2026, 8, 13, 20, 0),
+        venue_name="Venue Two",
+        source_id=source.id,
+        source_event_id="two",
+        url="https://solo.example/two",
+    )
+    observe(db, source, [first])
+    project_all(db, source)
+
+    with db.snapshot() as conn:
+        before = db.get_event_count(conn=conn)
+        observe(db, source, [first, second])
+        project_all(db, source)
+        inside = db.get_event_count(conn=conn)
+
+    assert before == inside == 1
+    assert db.get_event_count() == 2
+
+
+def test_a_listing_reports_itself_stale_only_when_its_source_went_quiet(tmp_path):
+    """The payload's is_stale mirrors the projection's TTL suppression of the source."""
+    db = Database(tmp_path / "events.db")
+    now = datetime.now()
+    fresh = db.get_or_create_source("fresh", "Fresh Source", priority=1)
+    quiet = db.get_or_create_source("quiet", "Quiet Source", priority=2)
+    never = db.get_or_create_source("never", "Never Source", priority=3)
+    db.update_source_stats(fresh.id, success=True, events_found=1, now=now)
+    db.update_source_stats(quiet.id, success=True, events_found=1, now=now - timedelta(days=30))
+
+    start = now + timedelta(days=5)
+    with db.connection(immediate=True) as conn:
+        for source in (fresh, quiet, never):
+            db.replace_source_observations(
+                conn,
+                source.id,
+                [
+                    make_event(
+                        title="Recurring Show",
+                        start_time=start,
+                        venue_name="The Venue",
+                        source_id=source.id,
+                        source_event_id="show-1",
+                        url=f"https://{source.key}.example/show-1",
+                    )
+                ],
+                now=now,
+            )
+        conn.execute("UPDATE event_observations SET event_id = 1")
+
+    listings = {item.source_name: item.is_stale for item in db.get_event_sources(1)}
+    assert listings == {
+        "Fresh Source": False,
+        "Quiet Source": True,
+        "Never Source": False,
+    }
+
+
+def test_a_migrated_events_table_stops_reusing_freed_ids(tmp_path):
+    path = tmp_path / "events.db"
+    write_legacy_database(path)
+
+    db = Database(path)
+
+    with db.connection() as conn:
+        sql = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'events'"
+        ).fetchone()["sql"]
+        assert "AUTOINCREMENT" in sql.upper()
+        highest = conn.execute("SELECT MAX(id) AS top FROM events").fetchone()["top"]
+        conn.execute("DELETE FROM events WHERE id = ?", (highest,))
+        conn.execute(
+            "INSERT INTO events (title, start_time, url) VALUES ('New Event', ?, 'https://x.example')",
+            (NOW,),
+        )
+        reused = conn.execute("SELECT id FROM events WHERE title = 'New Event'").fetchone()["id"]
+    assert reused > highest
+
+
 def test_concurrent_first_opens_of_a_legacy_database_all_succeed(tmp_path):
     """The advisory init lock serializes the multi-step first-open migration."""
     path = tmp_path / "events.db"
@@ -501,7 +632,10 @@ def test_the_backfill_copies_event_fields_onto_observations_that_lack_them(tmp_p
     assert backfilled["venue_address"] == "123 Mission St"
 
 
-def test_a_legacy_database_opens_on_a_sqlite_too_old_to_drop_a_column(tmp_path, monkeypatch):
+def test_a_legacy_database_sheds_is_stale_even_on_a_sqlite_too_old_to_drop_a_column(
+    tmp_path, monkeypatch
+):
+    """The AUTOINCREMENT table rebuild removes the dead column without DROP COLUMN."""
     path = tmp_path / "events.db"
     write_legacy_database(path)
     monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 34, 0))
@@ -511,7 +645,7 @@ def test_a_legacy_database_opens_on_a_sqlite_too_old_to_drop_a_column(tmp_path, 
 
     with reopened.connection() as conn:
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(events)").fetchall()}
-    assert "is_stale" in columns
+    assert "is_stale" not in columns
     assert "canonical_key" in columns
     assert set(observations(db, 1)) == {"funcheap-1"}
 
