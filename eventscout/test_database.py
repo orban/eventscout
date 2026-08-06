@@ -1,6 +1,6 @@
 import sqlite3
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -413,6 +413,44 @@ def test_a_replace_inside_a_failed_transaction_leaves_the_previous_set_intact(tm
             raise RuntimeError("the projection blew up")
 
     assert set(observations(db, source.id)) == {"original"}
+
+
+def test_a_listing_reports_itself_stale_only_when_its_source_went_quiet(tmp_path):
+    """The payload's is_stale mirrors the projection's TTL suppression of the source."""
+    db = Database(tmp_path / "events.db")
+    now = datetime.now()
+    fresh = db.get_or_create_source("fresh", "Fresh Source", priority=1)
+    quiet = db.get_or_create_source("quiet", "Quiet Source", priority=2)
+    never = db.get_or_create_source("never", "Never Source", priority=3)
+    db.update_source_stats(fresh.id, success=True, events_found=1, now=now)
+    db.update_source_stats(quiet.id, success=True, events_found=1, now=now - timedelta(days=30))
+
+    start = now + timedelta(days=5)
+    with db.connection(immediate=True) as conn:
+        for source in (fresh, quiet, never):
+            db.replace_source_observations(
+                conn,
+                source.id,
+                [
+                    make_event(
+                        title="Recurring Show",
+                        start_time=start,
+                        venue_name="The Venue",
+                        source_id=source.id,
+                        source_event_id="show-1",
+                        url=f"https://{source.key}.example/show-1",
+                    )
+                ],
+                now=now,
+            )
+        conn.execute("UPDATE event_observations SET event_id = 1")
+
+    listings = {item.source_name: item.is_stale for item in db.get_event_sources(1)}
+    assert listings == {
+        "Fresh Source": False,
+        "Quiet Source": True,
+        "Never Source": False,
+    }
 
 
 def test_a_migrated_events_table_stops_reusing_freed_ids(tmp_path):

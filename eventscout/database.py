@@ -6,7 +6,7 @@ import sqlite3
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from eventscout.config import settings
@@ -92,6 +92,8 @@ class EventSource:
     venue_name: str | None
     status: str
     last_seen: datetime | None
+    # True when this listing's source is TTL-suppressed: it recorded a success once but
+    # none within stale_after_days, so the projection no longer takes its word.
     is_stale: bool
 
 
@@ -200,7 +202,6 @@ CREATE TABLE IF NOT EXISTS {{table}} (
     is_all_day BOOLEAN DEFAULT FALSE,
     status TEXT NOT NULL DEFAULT '{STATUS_SCHEDULED}',
     last_seen DATETIME,
-    is_stale BOOLEAN DEFAULT FALSE,
     UNIQUE(source_id, source_event_id)
 )
 """
@@ -225,7 +226,7 @@ OBSERVATION_BACKFILL_COLUMNS = (
 OBSERVATION_EXTENDED_COLUMNS = (*OBSERVATION_BACKFILL_COLUMNS, "is_all_day")
 
 # Every column a source run writes, apart from the (source_id, source_event_id) conflict key
-# and the run-stamped last_seen/is_stale. Each name is an `Event` attribute except
+# and the run-stamped last_seen. Each name is an `Event` attribute except
 # normalized_url, which `_observation_values` derives.
 OBSERVATION_WRITE_COLUMNS = (
     "url",
@@ -247,12 +248,11 @@ OBSERVATION_WRITE_COLUMNS = (
 
 OBSERVATION_UPSERT = f"""
 INSERT INTO event_observations (
-    source_id, source_event_id, {", ".join(OBSERVATION_WRITE_COLUMNS)}, last_seen, is_stale
-) VALUES (?, ?, {", ".join("?" * len(OBSERVATION_WRITE_COLUMNS))}, ?, FALSE)
+    source_id, source_event_id, {", ".join(OBSERVATION_WRITE_COLUMNS)}, last_seen
+) VALUES (?, ?, {", ".join("?" * len(OBSERVATION_WRITE_COLUMNS))}, ?)
 ON CONFLICT(source_id, source_event_id) DO UPDATE SET
     {", ".join(f"{column} = excluded.{column}" for column in OBSERVATION_WRITE_COLUMNS)},
-    last_seen = excluded.last_seen,
-    is_stale = FALSE
+    last_seen = excluded.last_seen
 """
 
 
@@ -416,6 +416,9 @@ class Database:
             return False
         columns = {row["name"]: row for row in info}
         if any(column not in columns for column in OBSERVATION_EXTENDED_COLUMNS):
+            return True
+        if "is_stale" in columns:
+            # Dead column no run ever set TRUE; the copy through the fresh table sheds it.
             return True
         if columns["event_id"]["notnull"]:
             return True
@@ -665,7 +668,8 @@ class Database:
         with self.connection() as conn:
             rows = conn.execute(
                 """
-                SELECT observation.*, sources.name AS source_name
+                SELECT observation.*, sources.name AS source_name,
+                       sources.last_success_at AS source_last_success_at
                 FROM event_observations observation
                 JOIN sources ON sources.id = observation.source_id
                 WHERE observation.event_id = ?
@@ -673,6 +677,9 @@ class Database:
                 """,
                 (event_id,),
             ).fetchall()
+        # Mirrors the projection's TTL suppression: a recorded-but-old success marks the
+        # source stale; a source that never recorded one predates the timestamp.
+        stale_cutoff = datetime.now() - timedelta(days=settings.stale_after_days)
         return [
             EventSource(
                 id=row["id"],
@@ -688,7 +695,10 @@ class Database:
                 venue_name=row["venue_name"],
                 status=row["status"],
                 last_seen=parse_datetime(row["last_seen"]),
-                is_stale=bool(row["is_stale"]),
+                is_stale=(
+                    (last_success := parse_datetime(row["source_last_success_at"])) is not None
+                    and last_success < stale_cutoff
+                ),
             )
             for row in rows
         ]
