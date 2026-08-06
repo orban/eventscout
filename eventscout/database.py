@@ -62,6 +62,7 @@ class Event:
     source_event_id: str | None = None
     canonical_key: str | None = None
     status: str = "scheduled"
+    is_all_day: bool = False
     created_at: datetime | None = None
     updated_at: datetime | None = None
     is_stale: bool = False
@@ -150,24 +151,9 @@ CREATE TABLE IF NOT EXISTS events (
     source_event_id TEXT,
     canonical_key TEXT,
     status TEXT NOT NULL DEFAULT 'scheduled',
+    is_all_day BOOLEAN DEFAULT FALSE,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    is_stale BOOLEAN DEFAULT FALSE,
-    UNIQUE(source_id, source_event_id)
-);
-
-CREATE TABLE IF NOT EXISTS event_observations (
-    id INTEGER PRIMARY KEY,
-    event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
-    source_id INTEGER NOT NULL REFERENCES sources(id),
-    source_event_id TEXT NOT NULL,
-    url TEXT NOT NULL,
-    normalized_url TEXT NOT NULL,
-    title TEXT NOT NULL,
-    start_time DATETIME NOT NULL,
-    venue_name TEXT,
-    status TEXT NOT NULL DEFAULT 'scheduled',
-    last_seen DATETIME DEFAULT CURRENT_TIMESTAMP,
     is_stale BOOLEAN DEFAULT FALSE,
     UNIQUE(source_id, source_event_id)
 );
@@ -176,9 +162,6 @@ CREATE INDEX IF NOT EXISTS idx_events_start_time ON events(start_time);
 CREATE INDEX IF NOT EXISTS idx_events_category ON events(category);
 CREATE INDEX IF NOT EXISTS idx_events_source_id ON events(source_id);
 CREATE INDEX IF NOT EXISTS idx_events_is_stale ON events(is_stale);
-CREATE INDEX IF NOT EXISTS idx_observations_event_id ON event_observations(event_id);
-CREATE INDEX IF NOT EXISTS idx_observations_source_id ON event_observations(source_id);
-CREATE INDEX IF NOT EXISTS idx_observations_normalized_url ON event_observations(normalized_url);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
     title,
@@ -205,6 +188,52 @@ CREATE TRIGGER IF NOT EXISTS events_au AFTER UPDATE ON events BEGIN
     VALUES (new.id, new.title, new.description, new.venue_name);
 END;
 """
+
+OBSERVATIONS_TABLE = """
+CREATE TABLE IF NOT EXISTS {table} (
+    id INTEGER PRIMARY KEY,
+    event_id INTEGER,
+    source_id INTEGER NOT NULL REFERENCES sources(id),
+    source_event_id TEXT NOT NULL,
+    url TEXT NOT NULL,
+    normalized_url TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT,
+    start_time DATETIME NOT NULL,
+    end_time DATETIME,
+    venue_name TEXT,
+    venue_address TEXT,
+    latitude REAL,
+    longitude REAL,
+    image_url TEXT,
+    price TEXT,
+    category TEXT,
+    is_all_day BOOLEAN DEFAULT FALSE,
+    status TEXT NOT NULL DEFAULT 'scheduled',
+    last_seen DATETIME,
+    is_stale BOOLEAN DEFAULT FALSE,
+    UNIQUE(source_id, source_event_id)
+)
+"""
+
+OBSERVATION_INDEXES = """
+CREATE INDEX IF NOT EXISTS idx_observations_event_id ON event_observations(event_id);
+CREATE INDEX IF NOT EXISTS idx_observations_source_id ON event_observations(source_id);
+CREATE INDEX IF NOT EXISTS idx_observations_normalized_url ON event_observations(normalized_url);
+"""
+
+OBSERVATION_BACKFILL_COLUMNS = (
+    "description",
+    "end_time",
+    "venue_address",
+    "latitude",
+    "longitude",
+    "image_url",
+    "price",
+    "category",
+)
+
+OBSERVATION_EXTENDED_COLUMNS = (*OBSERVATION_BACKFILL_COLUMNS, "is_all_day")
 
 
 def normalize_text(value: str | None) -> str:
@@ -349,7 +378,10 @@ class Database:
                 conn.execute(
                     "ALTER TABLE events ADD COLUMN status TEXT NOT NULL DEFAULT 'scheduled'"
                 )
+            if columns and "is_all_day" not in columns:
+                conn.execute("ALTER TABLE events ADD COLUMN is_all_day BOOLEAN DEFAULT FALSE")
             conn.executescript(SCHEMA)
+            conn.execute(OBSERVATIONS_TABLE.format(table="event_observations"))
             source_columns = {
                 row["name"] for row in conn.execute("PRAGMA table_info(sources)").fetchall()
             }
@@ -369,13 +401,55 @@ class Database:
                     "ALTER TABLE event_observations "
                     "ADD COLUMN status TEXT NOT NULL DEFAULT 'scheduled'"
                 )
+            if self._observations_need_rebuild(conn):
+                self._rebuild_observations(conn)
+            conn.executescript(OBSERVATION_INDEXES)
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_events_canonical_key ON events(canonical_key)"
             )
-            self._backfill_observations(conn)
+            now = datetime.now()
+            self._backfill_observations(conn, now)
+            self._backfill_observation_fields(conn, now)
 
-    def _backfill_observations(self, conn: sqlite3.Connection) -> None:
-        now = datetime.now()
+    def _observations_need_rebuild(self, conn: sqlite3.Connection) -> bool:
+        """Detect the pre-projection table shape: NOT NULL/cascading event_id or missing fields."""
+        info = conn.execute("PRAGMA table_info(event_observations)").fetchall()
+        if not info:
+            return False
+        columns = {row["name"]: row for row in info}
+        if any(column not in columns for column in OBSERVATION_EXTENDED_COLUMNS):
+            return True
+        if columns["event_id"]["notnull"]:
+            return True
+        return any(
+            row["table"] == "events"
+            for row in conn.execute("PRAGMA foreign_key_list(event_observations)").fetchall()
+        )
+
+    def _rebuild_observations(self, conn: sqlite3.Connection) -> None:
+        """SQLite cannot drop a column constraint in place, so copy through a fresh table.
+
+        The old table is dropped only once the copy lands, so an interrupted rebuild
+        leaves the original rows authoritative and the next open retries.
+        """
+        legacy_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(event_observations)").fetchall()
+        }
+        conn.execute("DROP TABLE IF EXISTS event_observations_rebuilt")
+        conn.execute(OBSERVATIONS_TABLE.format(table="event_observations_rebuilt"))
+        shared = ", ".join(
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(event_observations_rebuilt)").fetchall()
+            if row["name"] in legacy_columns
+        )
+        conn.execute(
+            f"INSERT INTO event_observations_rebuilt ({shared}) "
+            f"SELECT {shared} FROM event_observations"
+        )
+        conn.execute("DROP TABLE event_observations")
+        conn.execute("ALTER TABLE event_observations_rebuilt RENAME TO event_observations")
+
+    def _backfill_observations(self, conn: sqlite3.Connection, now: datetime) -> None:
         rows = conn.execute(
             """
             SELECT * FROM events
@@ -412,6 +486,23 @@ class Database:
                     event.is_stale,
                 ),
             )
+
+    def _backfill_observation_fields(self, conn: sqlite3.Connection, now: datetime) -> None:
+        """Copy extended fields from linked events onto observations that still lack them."""
+        copied = ", ".join(
+            f"{column} = COALESCE({column}, "
+            f"(SELECT {column} FROM events WHERE events.id = event_observations.event_id))"
+            for column in OBSERVATION_BACKFILL_COLUMNS
+        )
+        missing = " OR ".join(f"{column} IS NULL" for column in OBSERVATION_BACKFILL_COLUMNS)
+        conn.execute(
+            f"""
+            UPDATE event_observations
+            SET {copied}, last_seen = COALESCE(last_seen, ?)
+            WHERE event_id IS NOT NULL AND ({missing} OR last_seen IS NULL)
+            """,
+            (now,),
+        )
 
     def get_or_create_source(
         self, key: str, name: str | None = None, priority: int | None = None
@@ -468,6 +559,81 @@ class Database:
             rows = conn.execute("SELECT * FROM sources ORDER BY name").fetchall()
             return [_row_to_source(row) for row in rows]
 
+    def replace_source_observations(
+        self,
+        conn: sqlite3.Connection,
+        source_id: int,
+        events: list[Event],
+        now: datetime | None = None,
+    ) -> int:
+        """Swap a source's observation set inside the caller's transaction.
+
+        Observations of events already past keep their rows so absence from a later run
+        cannot erase history; the caller's transaction is what makes the swap atomic.
+        """
+        now = now or datetime.now()
+        today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        conn.execute(
+            """
+            DELETE FROM event_observations
+            WHERE source_id = ? AND COALESCE(end_time, start_time) >= ?
+            """,
+            (source_id, today),
+        )
+        for event in events:
+            if not event.title or not event.start_time or not event.url:
+                raise ValueError("event title, start_time, and url are required")
+            if not event.source_event_id:
+                raise ValueError("event source_event_id is required")
+            conn.execute(
+                """
+                INSERT INTO event_observations (
+                    source_id, source_event_id, url, normalized_url, title, description,
+                    start_time, end_time, venue_name, venue_address, latitude, longitude,
+                    image_url, price, category, is_all_day, status, last_seen, is_stale
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE)
+                ON CONFLICT(source_id, source_event_id) DO UPDATE SET
+                    url = excluded.url,
+                    normalized_url = excluded.normalized_url,
+                    title = excluded.title,
+                    description = excluded.description,
+                    start_time = excluded.start_time,
+                    end_time = excluded.end_time,
+                    venue_name = excluded.venue_name,
+                    venue_address = excluded.venue_address,
+                    latitude = excluded.latitude,
+                    longitude = excluded.longitude,
+                    image_url = excluded.image_url,
+                    price = excluded.price,
+                    category = excluded.category,
+                    is_all_day = excluded.is_all_day,
+                    status = excluded.status,
+                    last_seen = excluded.last_seen,
+                    is_stale = FALSE
+                """,
+                (
+                    source_id,
+                    event.source_event_id,
+                    event.url,
+                    normalize_url(event.url),
+                    event.title,
+                    event.description,
+                    event.start_time,
+                    event.end_time,
+                    event.venue_name,
+                    event.venue_address,
+                    event.latitude,
+                    event.longitude,
+                    event.image_url,
+                    event.price,
+                    event.category,
+                    event.is_all_day,
+                    event.status,
+                    now,
+                ),
+            )
+        return len(events)
+
     def upsert_event(self, event: Event, now: datetime | None = None) -> Event:
         return self.upsert_event_with_result(event, now=now).event
 
@@ -483,7 +649,7 @@ class Database:
             observation = conn.execute(
                 """
                 SELECT event_id FROM event_observations
-                WHERE source_id = ? AND source_event_id = ?
+                WHERE source_id = ? AND source_event_id = ? AND event_id IS NOT NULL
                 """,
                 (event.source_id, event.source_event_id),
             ).fetchone()
@@ -505,8 +671,9 @@ class Database:
                 INSERT INTO events (
                     title, description, start_time, end_time, venue_name, venue_address,
                     latitude, longitude, url, image_url, price, category, source_id,
-                    source_event_id, canonical_key, status, created_at, updated_at, is_stale
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE)
+                    source_event_id, canonical_key, status, is_all_day,
+                    created_at, updated_at, is_stale
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE)
                 RETURNING id
                 """,
                 (
@@ -526,6 +693,7 @@ class Database:
                     event.source_event_id,
                     event.canonical_key,
                     event.status,
+                    event.is_all_day,
                     now,
                     now,
                 ),
@@ -572,9 +740,29 @@ class Database:
         conn.execute(
             """
             INSERT INTO event_observations (
-                event_id, source_id, source_event_id, url, normalized_url,
-                title, start_time, venue_name, status, last_seen, is_stale
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE)
+                event_id, source_id, source_event_id, url, normalized_url, title, description,
+                start_time, end_time, venue_name, venue_address, latitude, longitude,
+                image_url, price, category, is_all_day, status, last_seen, is_stale
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE)
+            ON CONFLICT(source_id, source_event_id) DO UPDATE SET
+                event_id = excluded.event_id,
+                url = excluded.url,
+                normalized_url = excluded.normalized_url,
+                title = excluded.title,
+                description = excluded.description,
+                start_time = excluded.start_time,
+                end_time = excluded.end_time,
+                venue_name = excluded.venue_name,
+                venue_address = excluded.venue_address,
+                latitude = excluded.latitude,
+                longitude = excluded.longitude,
+                image_url = excluded.image_url,
+                price = excluded.price,
+                category = excluded.category,
+                is_all_day = excluded.is_all_day,
+                status = excluded.status,
+                last_seen = excluded.last_seen,
+                is_stale = FALSE
             """,
             (
                 event_id,
@@ -583,8 +771,17 @@ class Database:
                 event.url,
                 normalize_url(event.url),
                 event.title,
+                event.description,
                 event.start_time,
+                event.end_time,
                 event.venue_name,
+                event.venue_address,
+                event.latitude,
+                event.longitude,
+                event.image_url,
+                event.price,
+                event.category,
+                event.is_all_day,
                 event.status,
                 now,
             ),
@@ -596,8 +793,10 @@ class Database:
         conn.execute(
             """
             UPDATE event_observations
-            SET event_id = ?, url = ?, normalized_url = ?, title = ?, start_time = ?,
-                venue_name = ?, status = ?, last_seen = ?, is_stale = FALSE
+            SET event_id = ?, url = ?, normalized_url = ?, title = ?, description = ?,
+                start_time = ?, end_time = ?, venue_name = ?, venue_address = ?,
+                latitude = ?, longitude = ?, image_url = ?, price = ?, category = ?,
+                is_all_day = ?, status = ?, last_seen = ?, is_stale = FALSE
             WHERE source_id = ? AND source_event_id = ?
             """,
             (
@@ -605,8 +804,17 @@ class Database:
                 event.url,
                 normalize_url(event.url),
                 event.title,
+                event.description,
                 event.start_time,
+                event.end_time,
                 event.venue_name,
+                event.venue_address,
+                event.latitude,
+                event.longitude,
+                event.image_url,
+                event.price,
+                event.category,
+                event.is_all_day,
                 event.status,
                 now,
                 event.source_id,

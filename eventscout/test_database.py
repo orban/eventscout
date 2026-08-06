@@ -1,6 +1,8 @@
 import sqlite3
 from datetime import datetime
 
+import pytest
+
 from eventscout.database import Database, Event, EventFilters
 
 
@@ -14,6 +16,8 @@ def make_event(
     url: str,
     description: str | None = None,
     status: str = "scheduled",
+    end_time: datetime | None = None,
+    is_all_day: bool = False,
 ) -> Event:
     return Event(
         title=title,
@@ -25,7 +29,98 @@ def make_event(
         description=description,
         category="Music",
         status=status,
+        end_time=end_time,
+        is_all_day=is_all_day,
     )
+
+
+def observations(db: Database, source_id: int) -> dict[str, sqlite3.Row]:
+    with db.connection() as conn:
+        rows = conn.execute(
+            "SELECT * FROM event_observations WHERE source_id = ?", (source_id,)
+        ).fetchall()
+    return {row["source_event_id"]: row for row in rows}
+
+
+def write_legacy_database(path) -> None:
+    """Build the pre-projection schema: NOT NULL, cascading event_id and no extended fields."""
+    legacy = sqlite3.connect(path)
+    legacy.executescript(
+        """
+        CREATE TABLE sources (
+            id INTEGER PRIMARY KEY,
+            name TEXT UNIQUE NOT NULL,
+            last_scraped DATETIME,
+            last_success BOOLEAN,
+            events_found INTEGER DEFAULT 0
+        );
+        CREATE TABLE events (
+            id INTEGER PRIMARY KEY,
+            title TEXT NOT NULL,
+            description TEXT,
+            start_time DATETIME NOT NULL,
+            end_time DATETIME,
+            venue_name TEXT,
+            venue_address TEXT,
+            latitude REAL,
+            longitude REAL,
+            url TEXT NOT NULL,
+            image_url TEXT,
+            price TEXT,
+            category TEXT,
+            source_id INTEGER REFERENCES sources(id),
+            source_event_id TEXT,
+            status TEXT NOT NULL DEFAULT 'scheduled',
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            is_stale BOOLEAN DEFAULT FALSE,
+            UNIQUE(source_id, source_event_id)
+        );
+        CREATE TABLE event_observations (
+            id INTEGER PRIMARY KEY,
+            event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+            source_id INTEGER NOT NULL REFERENCES sources(id),
+            source_event_id TEXT NOT NULL,
+            url TEXT NOT NULL,
+            normalized_url TEXT NOT NULL,
+            title TEXT NOT NULL,
+            start_time DATETIME NOT NULL,
+            venue_name TEXT,
+            status TEXT NOT NULL DEFAULT 'scheduled',
+            last_seen DATETIME DEFAULT CURRENT_TIMESTAMP,
+            is_stale BOOLEAN DEFAULT FALSE,
+            UNIQUE(source_id, source_event_id)
+        );
+        CREATE INDEX idx_observations_event_id ON event_observations(event_id);
+        CREATE INDEX idx_observations_source_id ON event_observations(source_id);
+        CREATE INDEX idx_observations_normalized_url ON event_observations(normalized_url);
+
+        INSERT INTO sources (id, name) VALUES (1, 'SF Funcheap');
+        INSERT INTO events (
+            id, title, description, start_time, venue_name, venue_address, url,
+            price, category, source_id, source_event_id
+        ) VALUES (
+            1, 'Warehouse Party', 'The long description from the source page',
+            '2026-08-10 21:00:00', 'The Warehouse', '123 Mission St',
+            'https://funcheap.com/warehouse-party', 'Free', 'Music', 1, 'funcheap-1'
+        );
+        INSERT INTO event_observations (
+            event_id, source_id, source_event_id, url, normalized_url,
+            title, start_time, venue_name
+        ) VALUES (
+            1, 1, 'funcheap-1', 'https://funcheap.com/warehouse-party',
+            'https://funcheap.com/warehouse-party', 'Warehouse Party',
+            '2026-08-10 21:00:00', 'The Warehouse'
+        );
+
+        CREATE VIRTUAL TABLE events_fts USING fts5(
+            title, description, venue_name, content=events, content_rowid=id
+        );
+        INSERT INTO events_fts(events_fts) VALUES('rebuild');
+        """
+    )
+    legacy.commit()
+    legacy.close()
 
 
 def test_connections_run_in_wal_mode(tmp_path):
@@ -332,3 +427,181 @@ def test_cancelled_observation_hides_canonical_event_by_default(tmp_path):
         "scheduled",
         "cancelled",
     }
+
+
+def test_replacing_a_source_set_drops_omitted_upcoming_observations_and_keeps_past_ones(tmp_path):
+    db = Database(tmp_path / "events.db")
+    source = db.get_or_create_source("funcheap", "SF Funcheap")
+    now = datetime(2026, 8, 6, 9, 0)
+    first_run = [
+        make_event(
+            title="Last Week's Show",
+            start_time=datetime(2026, 8, 1, 20, 0),
+            venue_name="The Venue",
+            source_id=source.id,
+            source_event_id="past",
+            url="https://funcheap.com/past",
+        ),
+        make_event(
+            title="Next Week's Show",
+            start_time=datetime(2026, 8, 12, 20, 0),
+            venue_name="The Venue",
+            source_id=source.id,
+            source_event_id="upcoming",
+            url="https://funcheap.com/upcoming",
+        ),
+    ]
+
+    with db.connection() as conn:
+        db.replace_source_observations(conn, source.id, first_run, now=now)
+    with db.connection() as conn:
+        db.replace_source_observations(conn, source.id, [], now=now)
+
+    assert set(observations(db, source.id)) == {"past"}
+
+
+def test_a_multi_day_event_stays_replaceable_until_its_end_time_passes(tmp_path):
+    db = Database(tmp_path / "events.db")
+    source = db.get_or_create_source("funcheap", "SF Funcheap")
+    now = datetime(2026, 8, 6, 9, 0)
+    festival = make_event(
+        title="Outside Lands",
+        start_time=datetime(2026, 8, 4, 12, 0),
+        end_time=datetime(2026, 8, 9, 22, 0),
+        venue_name="Golden Gate Park",
+        source_id=source.id,
+        source_event_id="festival",
+        url="https://funcheap.com/festival",
+    )
+
+    with db.connection() as conn:
+        db.replace_source_observations(conn, source.id, [festival], now=now)
+    with db.connection() as conn:
+        db.replace_source_observations(conn, source.id, [], now=now)
+
+    assert observations(db, source.id) == {}
+
+
+def test_a_replace_inside_a_failed_transaction_leaves_the_previous_set_intact(tmp_path):
+    db = Database(tmp_path / "events.db")
+    source = db.get_or_create_source("funcheap", "SF Funcheap")
+    now = datetime(2026, 8, 6, 9, 0)
+    original = make_event(
+        title="Original Show",
+        start_time=datetime(2026, 8, 12, 20, 0),
+        venue_name="The Venue",
+        source_id=source.id,
+        source_event_id="original",
+        url="https://funcheap.com/original",
+    )
+    replacement = make_event(
+        title="Replacement Show",
+        start_time=datetime(2026, 8, 13, 20, 0),
+        venue_name="The Venue",
+        source_id=source.id,
+        source_event_id="replacement",
+        url="https://funcheap.com/replacement",
+    )
+
+    with db.connection(immediate=True) as conn:
+        db.replace_source_observations(conn, source.id, [original], now=now)
+
+    with pytest.raises(RuntimeError):
+        with db.connection(immediate=True) as conn:
+            db.replace_source_observations(conn, source.id, [replacement], now=now)
+            raise RuntimeError("the projection blew up")
+
+    assert set(observations(db, source.id)) == {"original"}
+
+
+def test_a_legacy_observation_table_rebuilds_and_keeps_its_rows(tmp_path):
+    path = tmp_path / "events.db"
+    write_legacy_database(path)
+
+    db = Database(path)
+
+    stored = observations(db, 1)
+    assert set(stored) == {"funcheap-1"}
+    assert stored["funcheap-1"]["title"] == "Warehouse Party"
+    assert stored["funcheap-1"]["event_id"] == 1
+
+
+def test_deleting_an_event_row_no_longer_cascades_into_its_observations(tmp_path):
+    path = tmp_path / "events.db"
+    write_legacy_database(path)
+    db = Database(path)
+
+    with db.connection() as conn:
+        conn.execute("DELETE FROM events WHERE id = 1")
+
+    assert set(observations(db, 1)) == {"funcheap-1"}
+
+
+def test_an_observation_inserts_without_an_event_row(tmp_path):
+    db = Database(tmp_path / "events.db")
+    source = db.get_or_create_source("funcheap", "SF Funcheap")
+
+    with db.connection() as conn:
+        db.replace_source_observations(
+            conn,
+            source.id,
+            [
+                make_event(
+                    title="Unprojected Show",
+                    start_time=datetime(2026, 8, 12, 20, 0),
+                    venue_name="The Venue",
+                    source_id=source.id,
+                    source_event_id="unprojected",
+                    url="https://funcheap.com/unprojected",
+                )
+            ],
+            now=datetime(2026, 8, 6, 9, 0),
+        )
+
+    assert observations(db, source.id)["unprojected"]["event_id"] is None
+    assert db.get_event_count() == 0
+
+
+def test_the_backfill_copies_event_fields_onto_observations_that_lack_them(tmp_path):
+    path = tmp_path / "events.db"
+    write_legacy_database(path)
+
+    db = Database(path)
+
+    backfilled = observations(db, 1)["funcheap-1"]
+    assert backfilled["description"] == "The long description from the source page"
+    assert backfilled["price"] == "Free"
+    assert backfilled["category"] == "Music"
+    assert backfilled["venue_address"] == "123 Mission St"
+
+
+def test_rerunning_the_backfill_leaves_observations_unchanged(tmp_path):
+    path = tmp_path / "events.db"
+    write_legacy_database(path)
+    first = dict(observations(Database(path), 1)["funcheap-1"])
+
+    second = dict(observations(Database(path), 1)["funcheap-1"])
+
+    assert second == first
+
+
+def test_all_day_flags_round_trip_through_observations_and_events(tmp_path):
+    db = Database(tmp_path / "events.db")
+    source = db.get_or_create_source("funcheap", "SF Funcheap")
+    all_day = make_event(
+        title="Street Fair",
+        start_time=datetime(2026, 8, 12, 0, 0),
+        venue_name="Valencia Street",
+        source_id=source.id,
+        source_event_id="street-fair",
+        url="https://funcheap.com/street-fair",
+        is_all_day=True,
+    )
+
+    with db.connection() as conn:
+        db.replace_source_observations(conn, source.id, [all_day], now=datetime(2026, 8, 6, 9, 0))
+    stored = db.upsert_event(all_day)
+
+    assert observations(db, source.id)["street-fair"]["is_all_day"]
+    assert db.get_event_by_id(stored.id).is_all_day
+    assert not db.get_event_by_id(stored.id).is_stale
