@@ -1,5 +1,6 @@
 """SQLite storage for canonical events and source-level observations."""
 
+import fcntl
 import logging
 import sqlite3
 from collections.abc import Iterable, Iterator
@@ -16,6 +17,7 @@ from eventscout.projection import (
     normalize_url,
     parse_datetime,
     project,
+    safe_url,
 )
 
 logger = logging.getLogger(__name__)
@@ -298,7 +300,15 @@ class Database:
     def __init__(self, db_path: Path | None = None):
         self.db_path = db_path or settings.db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._init_schema()
+        # The first-open migration runs many statements across implicit commits, so two
+        # processes constructing Database() against the same legacy file can interleave
+        # its steps or crash past the busy timeout. An exclusive advisory lock on a
+        # sibling sentinel file serializes construction; flock contends across distinct
+        # file descriptors, so this covers threads in one process too (POSIX-only).
+        lock_path = self.db_path.with_name(self.db_path.name + ".init-lock")
+        with open(lock_path, "w") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            self._init_schema()
 
     @contextmanager
     def connection(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
@@ -645,7 +655,9 @@ class Database:
                 source_id=row["source_id"],
                 source_name=row["source_name"],
                 source_event_id=row["source_event_id"],
-                url=row["url"],
+                # Observations keep the scraped URL verbatim; this read boundary is
+                # where non-http(s) values are withheld from hrefs and payloads.
+                url=safe_url(row["url"]) or "",
                 title=row["title"],
                 start_time=parse_datetime(row["start_time"]),
                 venue_name=row["venue_name"],
