@@ -429,6 +429,84 @@ def test_a_replace_inside_a_failed_transaction_leaves_the_previous_set_intact(tm
     assert set(observations(db, source.id)) == {"original"}
 
 
+def test_two_writers_contending_for_the_write_lock_both_commit(tmp_path):
+    """BEGIN IMMEDIATE under busy_timeout must queue, not fail, behind a held write lock."""
+    db = Database(tmp_path / "events.db")
+    source = db.get_or_create_source("solo", "Solo Source", priority=1)
+    held = make_event(
+        title="Held Show",
+        start_time=datetime(2026, 8, 12, 20, 0),
+        venue_name="Venue One",
+        source_id=source.id,
+        source_event_id="held",
+        url="https://solo.example/held",
+    )
+    second = make_event(
+        title="Second Show",
+        start_time=datetime(2026, 8, 13, 20, 0),
+        venue_name="Venue Two",
+        source_id=source.id,
+        source_event_id="second",
+        url="https://solo.example/second",
+    )
+    lock_held = threading.Event()
+    release = threading.Event()
+    errors: list[Exception] = []
+
+    def hold_the_write_lock() -> None:
+        try:
+            with db.connection(immediate=True) as conn:
+                db.replace_source_observations(conn, source.id, [held], now=NOW)
+                lock_held.set()
+                release.wait(timeout=10)
+        except Exception as error:  # noqa: BLE001 - any failure is the finding
+            errors.append(error)
+            lock_held.set()
+
+    holder = threading.Thread(target=hold_the_write_lock)
+    holder.start()
+    assert lock_held.wait(timeout=10)
+    # Let go of the lock shortly after the second writer starts blocking on it.
+    threading.Timer(0.3, release.set).start()
+    with db.connection(immediate=True) as conn:
+        db.replace_source_observations(conn, source.id, [held, second], now=NOW)
+    holder.join(timeout=10)
+
+    assert errors == []
+    assert set(observations(db, source.id)) == {"held", "second"}
+
+
+def test_an_interrupted_observation_rebuild_recovers_on_the_next_open(tmp_path):
+    """A crash between create-copy and drop-rename leaves the original authoritative."""
+    path = tmp_path / "events.db"
+    write_legacy_database(path)
+    torn = sqlite3.connect(path)
+    torn.execute("CREATE TABLE event_observations_rebuilt (id INTEGER PRIMARY KEY)")
+    torn.commit()
+    torn.close()
+
+    db = Database(path)
+
+    stored = observations(db, 1)
+    assert set(stored) == {"funcheap-1"}
+    assert stored["funcheap-1"]["title"] == "Warehouse Party"
+
+
+def test_an_interrupted_events_rebuild_recovers_on_the_next_open(tmp_path):
+    path = tmp_path / "events.db"
+    write_legacy_database(path)
+    torn = sqlite3.connect(path)
+    torn.execute("CREATE TABLE events_rebuilt (id INTEGER PRIMARY KEY)")
+    torn.commit()
+    torn.close()
+
+    db = Database(path)
+
+    with db.connection() as conn:
+        titles = [row["title"] for row in conn.execute("SELECT title FROM events").fetchall()]
+    assert titles == ["Warehouse Party"]
+
+
 def test_a_snapshot_read_does_not_see_a_projection_that_commits_midway(tmp_path):
     db = Database(tmp_path / "events.db")
     source = db.get_or_create_source("solo", "Solo Source", priority=1)
