@@ -6,60 +6,8 @@ from datetime import datetime, timedelta
 import pytest
 
 from eventscout import database
-from eventscout.database import Database, Event
-from eventscout.projection import ProjectionSource
-
-NOW = datetime(2026, 8, 6, 9, 0)
-
-
-def make_event(
-    *,
-    title: str,
-    start_time: datetime,
-    venue_name: str,
-    source_id: int,
-    source_event_id: str,
-    url: str,
-    description: str | None = None,
-    status: str = "scheduled",
-    end_time: datetime | None = None,
-    is_all_day: bool = False,
-) -> Event:
-    return Event(
-        title=title,
-        start_time=start_time,
-        venue_name=venue_name,
-        source_id=source_id,
-        source_event_id=source_event_id,
-        url=url,
-        description=description,
-        category="Music",
-        status=status,
-        end_time=end_time,
-        is_all_day=is_all_day,
-    )
-
-
-def observations(db: Database, source_id: int) -> dict[str, sqlite3.Row]:
-    with db.connection() as conn:
-        rows = conn.execute(
-            "SELECT * FROM event_observations WHERE source_id = ?", (source_id,)
-        ).fetchall()
-    return {row["source_event_id"]: row for row in rows}
-
-
-def observe(db: Database, source, events: list[Event], now: datetime = NOW) -> None:
-    """Seed the way the scraper does: replace the source's set inside one transaction."""
-    with db.connection(immediate=True) as conn:
-        db.record_source_run(conn, source.id, success=True, events_found=len(events), now=now)
-        db.replace_source_observations(conn, source.id, events, now=now)
-
-
-def project_all(db: Database, *sources, now: datetime = NOW) -> int:
-    configs = [
-        ProjectionSource(key=source.key, priority=source.priority or 1) for source in sources
-    ]
-    return db.rebuild_projection(configs, now=now)
+from eventscout.conftest import NOW, make_event, observations, observe, project_all
+from eventscout.database import Database
 
 
 def write_legacy_database(path) -> None:
@@ -594,9 +542,7 @@ def test_a_migrated_events_table_stops_reusing_freed_ids(tmp_path):
             "INSERT INTO events (title, start_time, url) VALUES ('New Event', ?, 'https://x.example')",
             (NOW,),
         )
-        reused = conn.execute(
-            "SELECT id FROM events WHERE title = 'New Event'"
-        ).fetchone()["id"]
+        reused = conn.execute("SELECT id FROM events WHERE title = 'New Event'").fetchone()["id"]
     assert reused > highest
 
 

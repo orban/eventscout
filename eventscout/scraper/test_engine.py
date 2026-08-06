@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from eventscout.config import settings
+from eventscout.conftest import make_event
 from eventscout.database import Database, Event, EventFilters
 from eventscout.scraper.engine import ScraperEngine, build_source_urls
 from eventscout.scraper.parsers.base import BaseParser, SourceConfig
@@ -61,12 +62,12 @@ def future(days: int = 30, hour: int = 20) -> datetime:
 
 def events_for(key: str, count: int, *, venue: str = "The Chapel") -> list[Event]:
     return [
-        Event(
+        make_event(
+            source_event_id=f"{key}-{index}",
             title=f"{key.title()} Show {index}",
             start_time=future(days=30 + index),
             venue_name=venue,
             url=f"https://{key}.example/e/{index}",
-            source_event_id=f"{key}-{index}",
         )
         for index in range(count)
     ]
