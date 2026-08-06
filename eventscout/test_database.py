@@ -415,6 +415,29 @@ def test_a_replace_inside_a_failed_transaction_leaves_the_previous_set_intact(tm
     assert set(observations(db, source.id)) == {"original"}
 
 
+def test_a_migrated_events_table_stops_reusing_freed_ids(tmp_path):
+    path = tmp_path / "events.db"
+    write_legacy_database(path)
+
+    db = Database(path)
+
+    with db.connection() as conn:
+        sql = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'events'"
+        ).fetchone()["sql"]
+        assert "AUTOINCREMENT" in sql.upper()
+        highest = conn.execute("SELECT MAX(id) AS top FROM events").fetchone()["top"]
+        conn.execute("DELETE FROM events WHERE id = ?", (highest,))
+        conn.execute(
+            "INSERT INTO events (title, start_time, url) VALUES ('New Event', ?, 'https://x.example')",
+            (NOW,),
+        )
+        reused = conn.execute(
+            "SELECT id FROM events WHERE title = 'New Event'"
+        ).fetchone()["id"]
+    assert reused > highest
+
+
 def test_concurrent_first_opens_of_a_legacy_database_all_succeed(tmp_path):
     """The advisory init lock serializes the multi-step first-open migration."""
     path = tmp_path / "events.db"
@@ -501,7 +524,10 @@ def test_the_backfill_copies_event_fields_onto_observations_that_lack_them(tmp_p
     assert backfilled["venue_address"] == "123 Mission St"
 
 
-def test_a_legacy_database_opens_on_a_sqlite_too_old_to_drop_a_column(tmp_path, monkeypatch):
+def test_a_legacy_database_sheds_is_stale_even_on_a_sqlite_too_old_to_drop_a_column(
+    tmp_path, monkeypatch
+):
+    """The AUTOINCREMENT table rebuild removes the dead column without DROP COLUMN."""
     path = tmp_path / "events.db"
     write_legacy_database(path)
     monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 34, 0))
@@ -511,7 +537,7 @@ def test_a_legacy_database_opens_on_a_sqlite_too_old_to_drop_a_column(tmp_path, 
 
     with reopened.connection() as conn:
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(events)").fetchall()}
-    assert "is_stale" in columns
+    assert "is_stale" not in columns
     assert "canonical_key" in columns
     assert set(observations(db, 1)) == {"funcheap-1"}
 

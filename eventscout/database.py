@@ -27,9 +27,6 @@ sqlite3.register_converter("DATETIME", lambda raw: datetime.fromisoformat(raw.de
 
 BUSY_TIMEOUT_MS = 5000
 
-# ALTER TABLE ... DROP COLUMN landed in SQLite 3.35.0.
-DROP_COLUMN_VERSION = (3, 35, 0)
-
 # Shared by the listing and its header count so the two can never drift. An all-day row is
 # stored at midnight, so comparing it at date granularity keeps it listed for the whole day
 # rather than dropping it the moment an "upcoming" filter passes 00:00.
@@ -109,20 +106,11 @@ class EventFilters:
     offset: int = 0
 
 
-SCHEMA = f"""
-CREATE TABLE IF NOT EXISTS sources (
-    id INTEGER PRIMARY KEY,
-    name TEXT UNIQUE NOT NULL,
-    key TEXT UNIQUE,
-    priority INTEGER,
-    last_scraped DATETIME,
-    last_success BOOLEAN,
-    last_success_at DATETIME,
-    events_found INTEGER DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS events (
-    id INTEGER PRIMARY KEY,
+# AUTOINCREMENT keeps freed ids from being reassigned, so a stale bookmarked
+# /event/{id} link 404s instead of rendering whichever event inherited the rowid.
+EVENTS_TABLE = f"""
+CREATE TABLE IF NOT EXISTS {{table}} (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     title TEXT NOT NULL,
     description TEXT,
     start_time DATETIME NOT NULL,
@@ -143,7 +131,22 @@ CREATE TABLE IF NOT EXISTS events (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(source_id, source_event_id)
+)
+"""
+
+SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS sources (
+    id INTEGER PRIMARY KEY,
+    name TEXT UNIQUE NOT NULL,
+    key TEXT UNIQUE,
+    priority INTEGER,
+    last_scraped DATETIME,
+    last_success BOOLEAN,
+    last_success_at DATETIME,
+    events_found INTEGER DEFAULT 0
 );
+
+{EVENTS_TABLE.format(table="events")};
 
 CREATE INDEX IF NOT EXISTS idx_events_start_time ON events(start_time);
 CREATE INDEX IF NOT EXISTS idx_events_category ON events(category);
@@ -352,22 +355,9 @@ class Database:
             if columns and "is_all_day" not in columns:
                 conn.execute("ALTER TABLE events ADD COLUMN is_all_day BOOLEAN DEFAULT FALSE")
                 migrated = True
-            if "is_stale" in columns:
-                # Staleness lives on the observation now; the projection never wrote this
-                # column. Its old index has to go first — SQLite will not drop an indexed
-                # column — and no trigger or view reads it.
-                conn.execute("DROP INDEX IF EXISTS idx_events_is_stale")
-                if sqlite3.sqlite_version_info >= DROP_COLUMN_VERSION:
-                    conn.execute("ALTER TABLE events DROP COLUMN is_stale")
-                    migrated = True
-                else:
-                    # Nothing reads the column, so leaving it costs a little space and no
-                    # correctness. `migrated` stays put: this branch runs on every open
-                    # under an old SQLite, and it must not re-trigger the one-shot backfill.
-                    logger.warning(
-                        "SQLite %s predates DROP COLUMN; events.is_stale stays orphaned",
-                        sqlite3.sqlite_version,
-                    )
+            # A leftover events.is_stale column needs no DROP COLUMN of its own: any
+            # table still carrying it predates AUTOINCREMENT, so the events rebuild
+            # below copies through a fresh table that simply omits it (index included).
             conn.executescript(SCHEMA)
             conn.execute(OBSERVATIONS_TABLE.format(table="event_observations"))
             source_columns = {
@@ -395,6 +385,12 @@ class Database:
                 migrated = True
             if self._observations_need_rebuild(conn):
                 self._rebuild_observations(conn)
+                migrated = True
+            # After the observations rebuild: a legacy observations table still carries
+            # an ON DELETE CASCADE reference to events, and dropping events under it
+            # would cascade the implicit DELETE straight through the observations.
+            if self._events_need_autoincrement(conn):
+                self._rebuild_events(conn)
                 migrated = True
             conn.executescript(OBSERVATION_INDEXES)
             conn.execute(
@@ -427,6 +423,35 @@ class Database:
             row["table"] == "events"
             for row in conn.execute("PRAGMA foreign_key_list(event_observations)").fetchall()
         )
+
+    def _events_need_autoincrement(self, conn: sqlite3.Connection) -> bool:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'events'"
+        ).fetchone()
+        return bool(row) and "AUTOINCREMENT" not in row["sql"].upper()
+
+    def _rebuild_events(self, conn: sqlite3.Connection) -> None:
+        """Copy events through a fresh AUTOINCREMENT table, keeping every existing id.
+
+        Inserting the old rows with explicit ids seeds sqlite_sequence at the current
+        maximum, so ids freed after this migration are never handed out again. The old
+        table is dropped only once the copy lands; its FTS triggers and indexes go down
+        with it, so the schema script re-runs to restore them before the FTS rebuild.
+        """
+        legacy_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(events)").fetchall()
+        }
+        conn.execute("DROP TABLE IF EXISTS events_rebuilt")
+        conn.execute(EVENTS_TABLE.format(table="events_rebuilt"))
+        shared = ", ".join(
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(events_rebuilt)").fetchall()
+            if row["name"] in legacy_columns
+        )
+        conn.execute(f"INSERT INTO events_rebuilt ({shared}) SELECT {shared} FROM events")
+        conn.execute("DROP TABLE events")
+        conn.execute("ALTER TABLE events_rebuilt RENAME TO events")
+        conn.executescript(SCHEMA)
 
     def _rebuild_observations(self, conn: sqlite3.Connection) -> None:
         """SQLite cannot drop a column constraint in place, so copy through a fresh table.

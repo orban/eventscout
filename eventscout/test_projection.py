@@ -483,6 +483,31 @@ def test_an_unsafe_url_falls_through_to_the_next_trusted_source(tmp_path):
     assert event.image_url is None
 
 
+def test_projection_churn_never_reassigns_a_freed_event_id(tmp_path):
+    """A retired event's id must not resurface on an unrelated event (stale links 404)."""
+    db = Database(tmp_path / "events.db")
+    source = add_source(db, "solo", 1)
+    observe(
+        db,
+        source,
+        [observation(source, "first", title="First Show", start_time=datetime(2026, 8, 12, 20, 0))],
+    )
+    db.rebuild_projection(configs(source), now=NOW)
+    [first] = projected(db)
+
+    observe(
+        db,
+        source,
+        [observation(source, "second", title="Second Show", start_time=datetime(2026, 8, 13, 20, 0))],
+    )
+    db.rebuild_projection(configs(source), now=NOW)
+
+    [second] = projected(db)
+    assert second.title == "Second Show"
+    assert second.id != first.id
+    assert db.get_event_by_id(first.id) is None
+
+
 def test_a_cluster_with_no_safe_url_projects_an_empty_url(tmp_path):
     db = Database(tmp_path / "events.db")
     source = add_source(db, "solo", 1)
