@@ -5,6 +5,7 @@ Runs the FastAPI web server with optional background scraping.
 
 import argparse
 import asyncio
+import json
 import logging
 import signal
 import sys
@@ -123,7 +124,12 @@ Examples:
     parser.add_argument(
         "--source",
         "-s",
-        help="Run specific source only (with --scrape-now)",
+        help="Run a specific source (with --scrape-now)",
+    )
+    parser.add_argument(
+        "--stats",
+        action="store_true",
+        help="Print canonical/source/deduplication counts and exit",
     )
 
     args = parser.parse_args()
@@ -135,30 +141,45 @@ Examples:
     # Ensure data directory exists
     settings.data_dir.mkdir(parents=True, exist_ok=True)
 
+    if args.stats:
+        from eventscout.database import Database
+
+        db = Database()
+        payload = db.get_deduplication_stats()
+        payload["sources"] = [
+            {
+                "name": source.name,
+                "last_scraped": source.last_scraped.isoformat() if source.last_scraped else None,
+                "last_success": source.last_success,
+                "events_found": source.events_found,
+            }
+            for source in db.get_all_sources()
+        ]
+        print(json.dumps(payload, indent=2))
+        return
+
     if args.scrape_now:
-        # Run scrapers and exit
         from eventscout.scraper.engine import ScraperEngine
 
         async def scrape_once():
             engine = ScraperEngine()
             await engine.start()
-            results = await engine.run_once(args.source)
-            await engine.stop()
-            return results
+            try:
+                return await engine.run_once(args.source)
+            finally:
+                await engine.stop()
 
         results = asyncio.run(scrape_once())
-        print(f"\nScrape results: {results}")
-        total = sum(results.values())
-        print(f"Total events: {total}")
-        sys.exit(0)
+        print(json.dumps(results, indent=2))
+        if any(result.get("error") for result in results.values()):
+            sys.exit(1)
+        return
 
     if args.web_only:
         logger.info(f"Starting web server at http://{args.host}:{args.port}")
         run_web_only(args.host, args.port, args.debug)
     else:
-        logger.info(
-            f"Starting web server with scraper at http://{args.host}:{args.port}"
-        )
+        logger.info(f"Starting web server with scraper at http://{args.host}:{args.port}")
         asyncio.run(run_with_scraper(args.host, args.port, args.debug))
 
 

@@ -3,12 +3,13 @@
 from datetime import datetime, timedelta
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse
 
 from eventscout.database import Database, EventFilters
 
 router = APIRouter()
+PAGE_SIZE = 50
 
 
 def get_db(request: Request) -> Database:
@@ -17,33 +18,28 @@ def get_db(request: Request) -> Database:
 
 
 def get_templates(request: Request):
-    """Dependency to get templates."""
+    """Dependency to get templates instance."""
     return request.app.state.templates
 
 
-@router.get("/", response_class=HTMLResponse)
-async def index(
-    request: Request,
-    db: Annotated[Database, Depends(get_db)],
-):
-    """Main page - event list view."""
-    templates = get_templates(request)
-
-    # Get filter parameters
-    search = request.query_params.get("search", "")
-    category = request.query_params.get("category", "")
-    date_filter = request.query_params.get("date", "upcoming")
-
-    # Build filters
-    filters = EventFilters(limit=50)
+def build_event_filters(
+    *,
+    search: str,
+    category: str,
+    date_filter: str,
+    page: int,
+) -> EventFilters:
+    """Build the shared list/partial filters for one results page."""
+    filters = EventFilters(
+        limit=PAGE_SIZE + 1,
+        offset=(page - 1) * PAGE_SIZE,
+    )
 
     if search:
         filters.search = search
-
     if category:
         filters.category = category
 
-    # Date filtering
     now = datetime.now()
     if date_filter == "today":
         filters.start_date = now.replace(hour=0, minute=0, second=0)
@@ -58,13 +54,39 @@ async def index(
     elif date_filter == "upcoming":
         filters.start_date = now
 
-    events = db.get_events(filters)
+    return filters
+
+
+@router.get("/", response_class=HTMLResponse)
+async def index(
+    request: Request,
+    db: Annotated[Database, Depends(get_db)],
+    page: int = 1,
+):
+    """Main page - event list view."""
+    templates = get_templates(request)
+
+    search = request.query_params.get("search", "")
+    category = request.query_params.get("category", "")
+    date_filter = request.query_params.get("date", "upcoming")
+    page = max(page, 1)
+
+    filters = build_event_filters(
+        search=search,
+        category=category,
+        date_filter=date_filter,
+        page=page,
+    )
+    results = db.get_events(filters)
+    events = results[:PAGE_SIZE]
+    has_next = len(results) > PAGE_SIZE
     categories = db.get_categories()
-    total_count = db.get_event_count()
+    total_count = db.get_event_count(filters.start_date)
 
     return templates.TemplateResponse(
-        "index.html",
-        {
+        request=request,
+        name="index.html",
+        context={
             "request": request,
             "events": events,
             "categories": categories,
@@ -72,6 +94,8 @@ async def index(
             "current_search": search,
             "current_category": category,
             "current_date": date_filter,
+            "page": page,
+            "has_next": has_next,
         },
     )
 
@@ -88,39 +112,28 @@ async def events_partial(
     """HTMX partial - event list only (for dynamic filtering)."""
     templates = get_templates(request)
 
-    filters = EventFilters(
-        limit=50,
-        offset=(page - 1) * 50,
+    page = max(page, 1)
+    filters = build_event_filters(
+        search=search,
+        category=category,
+        date_filter=date,
+        page=page,
     )
-
-    if search:
-        filters.search = search
-
-    if category:
-        filters.category = category
-
-    # Date filtering
-    now = datetime.now()
-    if date == "today":
-        filters.start_date = now.replace(hour=0, minute=0, second=0)
-        filters.end_date = now.replace(hour=23, minute=59, second=59)
-    elif date == "tomorrow":
-        tomorrow = now + timedelta(days=1)
-        filters.start_date = tomorrow.replace(hour=0, minute=0, second=0)
-        filters.end_date = tomorrow.replace(hour=23, minute=59, second=59)
-    elif date == "week":
-        filters.start_date = now
-        filters.end_date = now + timedelta(days=7)
-    elif date == "upcoming":
-        filters.start_date = now
-
-    events = db.get_events(filters)
+    results = db.get_events(filters)
+    events = results[:PAGE_SIZE]
+    has_next = len(results) > PAGE_SIZE
 
     return templates.TemplateResponse(
-        "partials/event_list.html",
-        {
+        request=request,
+        name="partials/event_list.html",
+        context={
             "request": request,
             "events": events,
+            "current_search": search,
+            "current_category": category,
+            "current_date": date,
+            "page": page,
+            "has_next": has_next,
         },
     )
 
@@ -136,13 +149,23 @@ async def event_detail(
 
     event = db.get_event_by_id(event_id)
     if not event:
-        return HTMLResponse("Event not found", status_code=404)
+        # Rebuilding the projection can retire an event row's id, so a bookmarked link
+        # lands here rather than on a dead end (R16).
+        return templates.TemplateResponse(
+            request=request,
+            name="not_found.html",
+            context={"request": request},
+            status_code=404,
+        )
+    event_sources = db.get_event_sources(event_id)
 
     return templates.TemplateResponse(
-        "event_detail.html",
-        {
+        request=request,
+        name="event_detail.html",
+        context={
             "request": request,
             "event": event,
+            "event_sources": event_sources,
         },
     )
 
@@ -155,11 +178,18 @@ async def calendar_view(
     templates = get_templates(request)
 
     return templates.TemplateResponse(
-        "calendar.html",
-        {
+        request=request,
+        name="calendar.html",
+        context={
             "request": request,
         },
     )
+
+
+@router.get("/health")
+async def health(db: Annotated[Database, Depends(get_db)]):
+    """Report application and database readiness."""
+    return {"status": "ok", **db.get_deduplication_stats()}
 
 
 @router.get("/api/events")
@@ -172,11 +202,7 @@ async def api_events(
     """API endpoint for calendar events (FullCalendar format)."""
     # Parse dates
     start_date = datetime.fromisoformat(start) if start else datetime.now()
-    end_date = (
-        datetime.fromisoformat(end)
-        if end
-        else start_date + timedelta(days=30)
-    )
+    end_date = datetime.fromisoformat(end) if end else start_date + timedelta(days=30)
 
     events = db.get_events_for_calendar(start_date, end_date)
 
@@ -185,6 +211,27 @@ async def api_events(
         events = [e for e in events if e.get("extendedProps", {}).get("category") == category]
 
     return events
+
+
+@router.get("/api/events/{event_id}/sources")
+async def api_event_sources(
+    event_id: int,
+    db: Annotated[Database, Depends(get_db)],
+):
+    """Return every source observation backing one canonical event."""
+    return [
+        {
+            "source": item.source_name,
+            "url": item.url,
+            "title": item.title,
+            "start_time": item.start_time.isoformat(),
+            "venue": item.venue_name,
+            "status": item.status,
+            "last_seen": item.last_seen.isoformat() if item.last_seen else None,
+            "is_stale": item.is_stale,
+        }
+        for item in db.get_event_sources(event_id)
+    ]
 
 
 @router.get("/api/sources")
@@ -211,7 +258,7 @@ async def api_stats(
 ):
     """API endpoint for statistics."""
     return {
-        "total_events": db.get_event_count(),
+        **db.get_deduplication_stats(),
         "categories": db.get_categories(),
         "sources": len(db.get_all_sources()),
     }

@@ -1,107 +1,104 @@
 {% extends "base.html" %}
 
-{% block title %}Events{% endblock %}
+{% block title %}Discover events{% endblock %}
 
 {% block content %}
-<div class="flex flex-col lg:flex-row gap-6">
-    <!-- Sidebar Filters -->
-    <aside class="lg:w-64 flex-shrink-0">
-        <div class="bg-white rounded-lg shadow p-4 sticky top-4">
-            <h2 class="font-semibold text-lg mb-4">Filters</h2>
+<section class="mb-8 grid gap-6 lg:grid-cols-[minmax(0,1fr)_18rem] lg:items-end">
+    <div>
+        <p class="mb-3 text-xs font-black uppercase tracking-[0.22em] text-[#f05a2a]">San Francisco · live index</p>
+        <h1 class="display-face max-w-4xl text-4xl font-bold leading-[0.98] text-[#121722] sm:text-5xl lg:text-6xl">
+            What’s happening in the city.
+        </h1>
+        <p class="mt-4 max-w-2xl text-base leading-7 text-[#5d6573] sm:text-lg">
+            Public events from across San Francisco, merged into one list with duplicate listings collapsed.
+        </p>
+    </div>
+    <div class="flex items-baseline gap-3 border-l-4 border-[#f05a2a] pl-4 lg:block">
+        <strong class="display-face text-4xl text-[#121722]">{{ total_count }}</strong>
+        <span class="text-sm font-bold uppercase tracking-[0.12em] text-[#5d6573] lg:mt-1 lg:block">active events indexed</span>
+    </div>
+</section>
 
-            <!-- Search -->
-            <div class="mb-4">
-                <label class="block text-sm font-medium text-gray-700 mb-1">Search</label>
+<section class="filter-shell mb-8 rounded-2xl p-4 lg:sticky lg:top-[4.9rem] lg:z-30" aria-labelledby="filter-heading">
+    <div class="mb-3 flex items-center justify-between gap-4 lg:hidden">
+        <h2 id="filter-heading" class="text-sm font-black uppercase tracking-[0.16em] text-[#5d6573]">Find events</h2>
+        <a href="/" class="text-link text-sm">Reset</a>
+    </div>
+
+    <form class="grid gap-3 md:grid-cols-[minmax(15rem,1fr)_12rem_14rem_auto] md:items-end" role="search" aria-label="Filter events">
+        <div>
+            <label for="event-search" class="mb-1.5 block text-xs font-black uppercase tracking-[0.12em] text-[#5d6573]">Search</label>
+            <div class="relative">
+                <svg class="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" aria-hidden="true" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m21 21-4.35-4.35m1.35-5.65a7 7 0 1 1-14 0 7 7 0 0 1 14 0Z" /></svg>
                 <input
-                    type="text"
+                    id="event-search"
+                    type="search"
                     name="search"
                     value="{{ current_search }}"
-                    placeholder="Search events..."
-                    class="w-full px-3 py-2 border border-gray-300 rounded-md focus:ring-indigo-500 focus:border-indigo-500"
+                    placeholder="Artist, venue, neighborhood…"
+                    autocomplete="off"
+                    class="field-control pl-10"
                     hx-get="/events"
-                    hx-trigger="keyup changed delay:300ms"
+                    hx-trigger="search, keyup changed delay:300ms"
                     hx-target="#event-list"
                     hx-include="[name='category'], [name='date']"
+                    hx-indicator="#filter-loading"
                 >
             </div>
+        </div>
 
-            <!-- Date Filter -->
-            <div class="mb-4">
-                <label class="block text-sm font-medium text-gray-700 mb-1">When</label>
-                <select
-                    name="date"
-                    class="w-full px-3 py-2 border border-gray-300 rounded-md focus:ring-indigo-500 focus:border-indigo-500"
-                    hx-get="/events"
-                    hx-trigger="change"
-                    hx-target="#event-list"
-                    hx-include="[name='search'], [name='category']"
-                >
-                    <option value="upcoming" {% if current_date == 'upcoming' %}selected{% endif %}>Upcoming</option>
-                    <option value="today" {% if current_date == 'today' %}selected{% endif %}>Today</option>
-                    <option value="tomorrow" {% if current_date == 'tomorrow' %}selected{% endif %}>Tomorrow</option>
-                    <option value="week" {% if current_date == 'week' %}selected{% endif %}>This Week</option>
-                </select>
-            </div>
-
-            <!-- Category Filter -->
-            <div class="mb-4">
-                <label class="block text-sm font-medium text-gray-700 mb-1">Category</label>
-                <select
-                    name="category"
-                    class="w-full px-3 py-2 border border-gray-300 rounded-md focus:ring-indigo-500 focus:border-indigo-500"
-                    hx-get="/events"
-                    hx-trigger="change"
-                    hx-target="#event-list"
-                    hx-include="[name='search'], [name='date']"
-                >
-                    <option value="">All Categories</option>
-                    {% for cat in categories %}
-                    <option value="{{ cat }}" {% if current_category == cat %}selected{% endif %}>{{ cat }}</option>
-                    {% endfor %}
-                </select>
-            </div>
-
-            <!-- Clear Filters -->
-            <a
-                href="/"
-                class="block text-center text-sm text-indigo-600 hover:text-indigo-800"
+        <div>
+            <label for="date-filter" class="mb-1.5 block text-xs font-black uppercase tracking-[0.12em] text-[#5d6573]">When</label>
+            <select
+                id="date-filter"
+                name="date"
+                class="field-control"
+                hx-get="/events"
+                hx-trigger="change"
+                hx-target="#event-list"
+                hx-include="[name='search'], [name='category']"
+                hx-indicator="#filter-loading"
             >
-                Clear all filters
-            </a>
-
-            <!-- Stats -->
-            <div class="mt-6 pt-4 border-t border-gray-200">
-                <p class="text-sm text-gray-500">
-                    {{ total_count }} events total
-                </p>
-            </div>
-        </div>
-    </aside>
-
-    <!-- Event List -->
-    <div class="flex-1">
-        <div class="mb-4 flex items-center justify-between">
-            <h1 class="text-2xl font-bold text-gray-900">
-                {% if current_search %}
-                    Search: "{{ current_search }}"
-                {% elif current_date == 'today' %}
-                    Today's Events
-                {% elif current_date == 'tomorrow' %}
-                    Tomorrow's Events
-                {% elif current_date == 'week' %}
-                    This Week
-                {% else %}
-                    Upcoming Events
-                {% endif %}
-            </h1>
-            <span class="htmx-indicator text-indigo-600">
-                Loading...
-            </span>
+                <option value="upcoming" {% if current_date == 'upcoming' %}selected{% endif %}>Upcoming</option>
+                <option value="today" {% if current_date == 'today' %}selected{% endif %}>Today</option>
+                <option value="tomorrow" {% if current_date == 'tomorrow' %}selected{% endif %}>Tomorrow</option>
+                <option value="week" {% if current_date == 'week' %}selected{% endif %}>Next 7 days</option>
+            </select>
         </div>
 
-        <div id="event-list">
-            {% include "partials/event_list.html" %}
+        <div>
+            <label for="category-filter" class="mb-1.5 block text-xs font-black uppercase tracking-[0.12em] text-[#5d6573]">Category</label>
+            <select
+                id="category-filter"
+                name="category"
+                class="field-control"
+                hx-get="/events"
+                hx-trigger="change"
+                hx-target="#event-list"
+                hx-include="[name='search'], [name='date']"
+                hx-indicator="#filter-loading"
+            >
+                <option value="">All categories</option>
+                {% for cat in categories %}
+                <option value="{{ cat }}" {% if current_category == cat %}selected{% endif %}>{{ cat }}</option>
+                {% endfor %}
+            </select>
         </div>
+
+        <div class="hidden md:block">
+            <a href="/" class="button-secondary min-w-24">Reset</a>
+        </div>
+    </form>
+
+    <div id="filter-loading" class="htmx-indicator mt-3 items-center gap-2 text-sm font-semibold text-[#2f55e7]" role="status">
+        <svg class="h-4 w-4 animate-spin" aria-hidden="true" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 0 1 8-8v4a4 4 0 0 0-4 4H4Z"></path></svg>
+        Updating events
     </div>
-</div>
+</section>
+
+<section aria-label="Event results">
+    <div id="event-list" aria-live="polite" aria-busy="false">
+        {% include "partials/event_list.html" %}
+    </div>
+</section>
 {% endblock %}

@@ -5,7 +5,6 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger(__name__)
@@ -77,13 +76,15 @@ class Settings(BaseSettings):
 settings = Settings()
 
 
-def load_sources() -> dict:
-    """Load source configurations from sources.yaml.
+def load_sources(sources_path: Path | None = None, *, include_disabled: bool = False) -> dict:
+    """Load source configurations from sources.yaml, keyed by source ID.
 
-    Returns:
-        Dictionary of source configurations keyed by source ID.
+    Each config carries a `priority` trust rank: explicit in yaml, else file position,
+    numbered across every source so disabling one does not renumber the rest. Scrapers
+    want the enabled sources; the projection wants the whole registry with its `enabled`
+    flags, since a disabled source is retired deliberately rather than merely absent.
     """
-    sources_path = settings.sources_file
+    sources_path = sources_path or settings.sources_file
     if not sources_path.exists():
         logger.warning(f"Sources file not found: {sources_path}")
         return {}
@@ -93,12 +94,16 @@ def load_sources() -> dict:
 
     sources = data.get("sources", {})
 
-    # Filter to enabled sources only
-    enabled = {
-        name: config
-        for name, config in sources.items()
-        if config.get("enabled", True)
-    }
+    loaded = {}
+    for rank, (name, config) in enumerate(sources.items(), start=1):
+        enabled = bool(config.get("enabled", True))
+        if not enabled and not include_disabled:
+            continue
+        loaded[name] = {
+            **config,
+            "priority": int(config.get("priority", rank)),
+            "enabled": enabled,
+        }
 
-    logger.info(f"Loaded {len(enabled)} enabled sources from {sources_path}")
-    return enabled
+    logger.info(f"Loaded {len(loaded)} sources from {sources_path}")
+    return loaded

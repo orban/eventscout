@@ -1,8 +1,9 @@
-"""Parser for 19hz.info - Bay Area electronic music events."""
+"""Parser for the 19Hz Bay Area electronic-music table."""
 
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
+from urllib.parse import urljoin
 
 from eventscout.database import Event
 from eventscout.scraper.metadata import fetch_metadata_batch
@@ -13,251 +14,135 @@ if TYPE_CHECKING:
 
 
 class NineteenhzParser(BaseParser):
-    """Parser for 19hz electronic music events.
-
-    19hz uses a well-structured table with columns:
-    - Date/Time
-    - Event Title @ Venue
-    - Tags (genre)
-    - Price | Age
-    - Organizers
-    - Links
-    """
-
     source_name = "19hz"
 
     async def parse_events(
-        self, html: str | None = None, page: "Page | None" = None
+        self,
+        html: str | None = None,
+        page: "Page | None" = None,
+        *,
+        source_url: str | None = None,
+        reference_time: datetime | None = None,
     ) -> list[Event]:
-        """Parse events from 19hz HTML."""
         if not html:
             return []
-
         soup = self.make_soup(html)
-        events = []
-
-        # Find the main events table
         table = soup.find("table")
         if not table:
-            self.logger.warning("No table found on 19hz page")
             return []
 
-        # Find all data rows (skip header)
-        rows = table.find_all("tr")
-
-        self.logger.info(f"Found {len(rows)} table rows")
-
-        for row in rows:
+        city = self.config.extra.get("city", "San Francisco")
+        reference_time = reference_time or datetime.now()
+        events = []
+        for row in table.select("tr"):
             cells = row.find_all("td")
             if len(cells) < 4:
-                continue  # Skip header or malformed rows
-
-            try:
-                event = self._parse_row(cells)
-                if event and event.title and event.url:
-                    events.append(event)
-            except Exception as e:
-                self.logger.debug(f"Failed to parse row: {e}")
                 continue
+            event = self._parse_row(cells, city, reference_time)
+            if event:
+                events.append(event)
 
-        self.logger.info(f"Parsed {len(events)} events from 19hz table")
-
-        # Fetch metadata (descriptions and images) from linked event pages
-        if events:
+        if events and self.config.extra.get("enrich_metadata", False):
             await self._enrich_with_metadata(events)
-
-        self.logger.info(f"Returning {len(events)} events from 19hz")
+        self.logger.info("Parsed %d %s events from 19Hz", len(events), city)
         return events
 
-    async def _enrich_with_metadata(self, events: list[Event]) -> None:
-        """Fetch og:description and og:image from event URLs."""
-        # Collect URLs that need metadata
-        urls = [e.url for e in events if e.url and e.url.startswith("http")]
-        if not urls:
-            return
+    def _parse_row(self, cells, city: str, reference_time: datetime) -> Event | None:
+        row_text = self.clean_text(" ".join(cell.get_text(" ", strip=True) for cell in cells))
+        title_cell_text = self.clean_text(cells[1].get_text(" ", strip=True))
+        city_pattern = rf"\({re.escape(city)}\)\s*$"
+        if not re.search(city_pattern, title_cell_text, re.IGNORECASE):
+            return None
 
-        self.logger.info(f"Fetching metadata from {len(urls)} event pages...")
+        start_time = self._parse_date(cells[0].get_text(" ", strip=True), reference_time)
+        if not start_time:
+            return None
 
-        # Fetch metadata in batch (5 concurrent requests)
-        metadata_map = await fetch_metadata_batch(urls, max_concurrent=5, timeout=10.0)
-
-        # Merge metadata into events
-        enriched = 0
-        for event in events:
-            if event.url in metadata_map:
-                meta = metadata_map[event.url]
-                if meta.description:
-                    # Prepend genre info if we have it, then add actual description
-                    if event.description and event.description.startswith("Genre:"):
-                        event.description = f"{event.description}\n\n{meta.description}"
-                    else:
-                        event.description = meta.description
-                    enriched += 1
-                if meta.image_url:
-                    event.image_url = meta.image_url
-
-        self.logger.info(f"Enriched {enriched} events with metadata")
-
-    def _parse_row(self, cells) -> Event | None:
-        """Parse a single table row into an Event."""
-        event = Event()
-
-        # Cell 0: Date/Time - e.g., "Mon: Jan 19 (7pm-2am)"
-        date_cell = cells[0]
-        date_text = date_cell.get_text(separator=" ", strip=True)
-        event.start_time = self._parse_date(date_text)
-
-        # Cell 1: Event Title @ Venue
-        title_cell = cells[1]
-        link = title_cell.find("a")
+        link = cells[1].find("a", href=True)
         if link:
-            event.title = link.get_text(strip=True)
-            event.url = link.get("href", "")
+            title = self.clean_text(link.get_text(" ", strip=True))
+            url = urljoin(self.config.url, link.get("href", ""))
         else:
-            # No link, get raw text
-            text = title_cell.get_text(strip=True)
-            if "@" in text:
-                event.title = text.split("@")[0].strip()
-            else:
-                event.title = text
-
-        if not event.title:
+            title = self.clean_text(title_cell_text.split("@")[0])
+            url = ""
+        if not title:
             return None
 
-        # Extract venue from title cell (after the link, contains "@ Venue (City)")
-        title_cell_text = title_cell.get_text(strip=True)
-        venue_match = re.search(r"@\s*(.+)$", title_cell_text)
-        if venue_match:
-            event.venue_name = venue_match.group(1).strip()
+        venue_match = re.search(r"@\s*(.*?)\s*\([^()]+\)\s*$", title_cell_text)
+        venue_name = self.clean_text(venue_match.group(1)) if venue_match else None
+        source_event_id = self.generate_event_id(
+            url or title, start_time.isoformat(), venue_name or ""
+        )
+        if not url:
+            url = f"{self.config.url}#event-{source_event_id}"
 
-        # Ensure URL is absolute
-        if event.url and not event.url.startswith("http"):
-            event.url = f"https://19hz.info/{event.url}"
+        tags = self.clean_text(cells[2].get_text(" ", strip=True))
+        organizer = self.clean_text(cells[4].get_text(" ", strip=True)) if len(cells) > 4 else ""
+        description_parts = []
+        if tags:
+            description_parts.append(f"Genre: {tags}")
+        if organizer:
+            description_parts.append(f"Organizer: {organizer}")
 
-        # Generate unique ID
-        event.source_event_id = self.generate_event_id(event.url or event.title)
-
-        # Cell 2: Tags (genre) - this becomes the description
-        if len(cells) > 2:
-            tags_cell = cells[2]
-            tags = tags_cell.get_text(strip=True)
-            if tags:
-                event.description = f"Genre: {tags}"
-
-        # Cell 3: Price | Age
-        if len(cells) > 3:
-            price_cell = cells[3]
-            price_text = price_cell.get_text(strip=True)
-            event.price = self._parse_price(price_text)
-
-        # Cell 4: Organizers (optional, add to description)
-        if len(cells) > 4:
-            org_cell = cells[4]
-            org = org_cell.get_text(strip=True)
-            if org and event.description:
-                event.description += f"\nOrganizer: {org}"
-            elif org:
-                event.description = f"Organizer: {org}"
-
-        # Cell 5: Links (optional, additional links)
-        if len(cells) > 5:
-            links_cell = cells[5]
-            extra_links = links_cell.find_all("a")
-            for extra_link in extra_links:
-                link_text = extra_link.get_text(strip=True)
-                link_url = extra_link.get("href", "")
-                if link_text and link_url and event.description:
-                    event.description += f"\n{link_text}: {link_url}"
-
-        # All 19hz events are electronic music
-        event.category = "Music"
-
-        return event
-
-    def _parse_date(self, date_text: str) -> datetime | None:
-        """Parse date from format like 'Mon: Jan 19 (7pm-2am)'."""
-        if not date_text:
-            return None
-
-        # Clean up the text
-        date_text = self.clean_text(date_text)
-
-        # Extract the date part: "Mon: Jan 19" or "Tue: Jan 20"
-        # Format is: Day: Mon DD (time)
-        date_match = re.search(
-            r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[:\s]+(\w+)\s+(\d{1,2})",
-            date_text,
-            re.IGNORECASE,
+        return Event(
+            title=title,
+            description="\n".join(description_parts) or None,
+            start_time=start_time,
+            venue_name=venue_name,
+            url=url,
+            price=self._parse_price(cells[3].get_text(" ", strip=True)),
+            category="Music",
+            status=self.event_status(f"{title} {row_text}"),
+            source_event_id=source_event_id,
         )
 
-        if not date_match:
+    def _parse_date(self, value: str, reference_time: datetime) -> datetime | None:
+        match = re.search(
+            r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[:\s]+([A-Za-z]+)\s+(\d{1,2})",
+            value,
+            re.IGNORECASE,
+        )
+        if not match:
             return None
-
-        month_str = date_match.group(1)
-        day = int(date_match.group(2))
-
-        # Map month abbreviations
-        month_map = {
-            "jan": 1, "feb": 2, "mar": 3, "apr": 4,
-            "may": 5, "jun": 6, "jul": 7, "aug": 8,
-            "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+        month_lookup = {
+            "jan": 1,
+            "feb": 2,
+            "mar": 3,
+            "apr": 4,
+            "may": 5,
+            "jun": 6,
+            "jul": 7,
+            "aug": 8,
+            "sep": 9,
+            "oct": 10,
+            "nov": 11,
+            "dec": 12,
         }
-        month = month_map.get(month_str.lower()[:3])
+        month = month_lookup.get(match.group(1).casefold()[:3])
         if not month:
             return None
-
-        # Determine year (assume current or next year)
-        now = datetime.now()
-        year = now.year
         try:
-            dt = datetime(year, month, day)
-            # If date is more than 30 days in the past, assume next year
-            if dt < now - __import__("datetime").timedelta(days=30):
-                dt = datetime(year + 1, month, day)
+            event_date = datetime(reference_time.year, month, int(match.group(2))).date()
         except ValueError:
             return None
+        if event_date < (reference_time - timedelta(days=30)).date():
+            event_date = event_date.replace(year=reference_time.year + 1)
+        start, _ = self.parse_time_range(event_date, value)
+        return start
 
-        # Try to extract start time from format like "(7pm-2am)" or "(9:30pm-2am)"
-        time_match = re.search(r"\((\d{1,2})(?::(\d{2}))?\s*(am|pm)", date_text, re.IGNORECASE)
-        if time_match:
-            hour = int(time_match.group(1))
-            minute = int(time_match.group(2)) if time_match.group(2) else 0
-            ampm = time_match.group(3).lower()
-
-            if ampm == "pm" and hour != 12:
-                hour += 12
-            elif ampm == "am" and hour == 12:
-                hour = 0
-
-            dt = dt.replace(hour=hour, minute=minute)
-        else:
-            # Default to 9pm for evening events
-            dt = dt.replace(hour=21, minute=0)
-
-        return dt
-
-    def _parse_price(self, price_text: str) -> str | None:
-        """Parse price from format like '$27.27 | All ages' or 'free | 21+'."""
-        if not price_text:
-            return None
-
-        price_text = price_text.lower().strip()
-
-        # Check for free
-        if "free" in price_text:
+    def _parse_price(self, value: str) -> str | None:
+        if "free" in value.casefold():
             return "Free"
+        return self.extract_price_from_text(value)
 
-        # Extract dollar amount
-        price_match = re.search(r"\$(\d+(?:\.\d{2})?)", price_text)
-        if price_match:
-            amount = float(price_match.group(1))
-            # Return whole number if no cents
-            if amount == int(amount):
-                return f"${int(amount)}"
-            return f"${amount:.2f}"
-
-        # Check for just age restriction (no price = free?)
-        if re.match(r"^\d+\+$", price_text):
-            return None  # Just age, no price info
-
-        return None
+    async def _enrich_with_metadata(self, events: list[Event]) -> None:
+        urls = [event.url for event in events if event.url.startswith("http")]
+        metadata = await fetch_metadata_batch(urls, max_concurrent=5, timeout=8.0)
+        for event in events:
+            item = metadata.get(event.url)
+            if not item:
+                continue
+            if item.description and len(item.description) > len(event.description or ""):
+                event.description = item.description
+            if item.image_url:
+                event.image_url = item.image_url

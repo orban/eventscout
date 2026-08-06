@@ -1,149 +1,135 @@
 # EventScout
 
-A personal event discovery tool that continuously scrapes Bay Area event sources and presents them in a searchable web interface with list and calendar views.
+EventScout collects public San Francisco event listings into one searchable SQLite database. It preserves every source observation, collapses likely cross-source duplicates into canonical event occurrences, and exposes the result through a CLI, JSON API, list view, and calendar.
 
-## Features
+It improves practical coverage; it cannot guarantee every event in San Francisco because private venue calendars, social posts, invitation-only events, and unindexed listings remain outside these sources.
 
-- **Multiple Event Sources**: Scrapes SF Funcheap, Do Bay, 19hz, and more
-- **Full-Text Search**: SQLite FTS5-powered search across event titles, descriptions, and venues
-- **List & Calendar Views**: Browse events in a filterable list or visual calendar
-- **Background Scraping**: APScheduler-based continuous scraping with configurable intervals
-- **Playwright Support**: Handles JavaScript-heavy sites with headless browser automation
+## Sources
 
-## Quick Start
+| Source | Coverage | Collection window |
+|---|---|---|
+| SF Funcheap | Free, inexpensive, civic, and neighborhood events | Calendar page horizon |
+| DoTheBay | Music, nightlife, arts, comedy, and curated events | 30 days |
+| SF Station | Broad local calendar including music, theater, comedy, film, and exhibitions | 30 days |
+| 19Hz | Electronic music, DJ nights, and nightlife | Full published listing |
+
+Only listings whose source location resolves to San Francisco are retained. Source runs fail closed when the parsed count falls below the configured minimum, preserving the last known-good snapshot instead of marking everything stale after a markup change.
+
+## Deduplication model
+
+`event_observations` is the source of truth: each source's full record, including its own description, price, and category. `events` holds a canonical projection recomputed from those observations after every successful scrape.
+
+Projection clusters observations with greedy, fuzzy title and venue matching in a tight time window; two observations from the same source never merge into one cluster, so separate showtimes and conflicting venue claims stay separate. Within a cluster, each field is resolved by source priority (ranked in `sources.yaml`), with freshness breaking ties between sources of equal rank. Status resolves worst-wins, so a live cancellation from any one source overrides a scheduled claim from another. Cancelled and postponed events stay listed with a status badge until their date passes rather than disappearing. Because projection only runs after a successful scrape, a failed or partial run never changes what's shown.
+
+## Quick start
+
+Requires Python 3.11 or newer.
 
 ```bash
-# Install dependencies
-pip install -e .
+python3 -m venv .venv
+.venv/bin/python -m pip install --editable '.[dev]'
+.venv/bin/python -m playwright install chromium
 
-# Install Playwright browsers (for JS-heavy sites)
-playwright install chromium
+# Collect all enabled sources once.
+.venv/bin/eventscout --scrape-now
 
-# Run the application
-python -m eventscout.main
+# Inspect canonical, observation, and deduplication counts.
+.venv/bin/eventscout --stats
 
-# Or run specific commands
-python -m eventscout.main --web-only      # Web server only
-python -m eventscout.main --scrape-now    # Scrape all sources once
-python -m eventscout.main --debug         # Debug mode with auto-reload
+# Start only the web/API process.
+.venv/bin/eventscout --web-only --host 127.0.0.1 --port 8000
 ```
 
-Then open http://localhost:8000 in your browser.
+Open <http://127.0.0.1:8000>. The SQLite database is written to `data/eventscout.db` and is intentionally ignored by Git.
 
-## Project Structure
+The database runs in WAL mode so a scrape and the web process can work on it at once. That means the on-disk database is three files: copying `eventscout.db` alone can produce a stale or torn backup. Back it up with `sqlite3 data/eventscout.db ".backup backup.db"`, or copy `eventscout.db`, `eventscout.db-wal`, and `eventscout.db-shm` together while nothing is writing.
 
+Run one source during development:
+
+```bash
+.venv/bin/eventscout --scrape-now --source funcheap
+.venv/bin/eventscout --scrape-now --source dothebay
+.venv/bin/eventscout --scrape-now --source sfstation
+.venv/bin/eventscout --scrape-now --source 19hz
 ```
-eventscout/
-├── eventscout/
-│   ├── __init__.py
-│   ├── main.py              # Entry point
-│   ├── config.py            # Settings
-│   ├── database.py          # SQLite models + FTS5
-│   ├── scraper/
-│   │   ├── __init__.py
-│   │   ├── engine.py        # Scheduler + runner
-│   │   ├── browser.py       # Playwright wrapper
-│   │   └── parsers/
-│   │       ├── base.py      # Base parser class
-│   │       ├── funcheap.py  # SF Funcheap
-│   │       ├── dobay.py     # Do Bay
-│   │       └── nineteenhz.py # 19hz
-│   └── web/
-│       ├── __init__.py
-│       ├── app.py           # FastAPI app
-│       ├── routes.py        # API endpoints
-│       └── templates/       # Jinja2 templates
-├── sources.yaml             # Source configurations
-├── pyproject.toml
-└── README.md
+
+## CLI
+
+```text
+eventscout --scrape-now [--source SOURCE]
+eventscout --stats
+eventscout --web-only [--host HOST] [--port PORT]
+eventscout --debug
 ```
+
+`--scrape-now` returns structured JSON with fetched_pages, parsed, observed, projected, rejected, and error counts for each source. It exits nonzero if any source fails.
+
+## API
+
+| Endpoint | Result |
+|---|---|
+| `GET /health` | Application readiness plus canonical/deduplication counts |
+| `GET /api/events?start=...&end=...` | Active canonical events in FullCalendar format |
+| `GET /api/events/{id}/sources` | Every source observation backing one event |
+| `GET /api/sources` | Per-source scrape status and count |
+| `GET /api/stats` | Canonical, observation, duplicate, category, and source counts |
+| `GET /` | Searchable list view |
+| `GET /events` | HTMX event-list partial |
+| `GET /event/{id}` | Event details and provenance links |
+| `GET /calendar` | Calendar view |
 
 ## Configuration
 
-Settings can be configured via environment variables (prefixed with `EVENTSCOUT_`) or a `.env` file:
-
-```env
-EVENTSCOUT_HOST=0.0.0.0
-EVENTSCOUT_PORT=8000
-EVENTSCOUT_DEBUG=true
-EVENTSCOUT_BROWSER_HEADLESS=true
-EVENTSCOUT_SCRAPE_INTERVAL_MINUTES=60
-```
-
-## Event Sources
-
-Configure sources in `sources.yaml`. Each source needs:
+Source definitions live in `sources.yaml`. A source can use one URL or a date-template URL:
 
 ```yaml
 sources:
-  funcheap:
-    name: "SF Funcheap"
-    url: "https://sf.funcheap.com/today/"
-    parser: "funcheap"
-    schedule: "0 */3 * * *"  # Cron expression
+  sfstation:
+    name: "SF Station"
+    url: "https://www.sfstation.com/calendar/{date}"
+    parser: "sfstation"
+    schedule: "45 */4 * * *"
     requires_js: false
     enabled: true
+    extra:
+      city: "San Francisco"
+      days_ahead: 30
+      date_format: "%m-%d-%Y"
+      minimum_expected_events: 1
 ```
 
-## Adding New Sources
+Application settings use `EVENTSCOUT_` environment variables or `.env`:
 
-1. Create a new parser in `eventscout/scraper/parsers/`:
-
-```python
-from eventscout.scraper.parsers.base import BaseParser
-from eventscout.database import Event
-
-class MyParser(BaseParser):
-    source_name = "mysource"
-
-    async def parse_events(self, html=None, page=None):
-        # Parse HTML and return list of Event objects
-        events = []
-        soup = self.make_soup(html)
-        # ... parsing logic ...
-        return events
+```env
+EVENTSCOUT_HOST=127.0.0.1
+EVENTSCOUT_PORT=8000
+EVENTSCOUT_DEBUG=false
+EVENTSCOUT_BROWSER_HEADLESS=true
+EVENTSCOUT_BROWSER_TIMEOUT_MS=30000
+EVENTSCOUT_LOG_LEVEL=INFO
 ```
 
-2. Add the source to `sources.yaml`
-3. Export in `parsers/__init__.py`
+## Adding a source
 
-## API Endpoints
+1. Add a `BaseParser` implementation under `eventscout/scraper/parsers/`.
+2. Give every occurrence a stable `source_event_id`; include its occurrence time for recurring listings.
+3. Filter location before returning `Event` objects.
+4. Add representative parser behavior tests next to the parser.
+5. Register the parser in `eventscout/scraper/parsers/__init__.py` and `sources.yaml`.
+6. Run the parser against the live source twice and verify the second run only updates observations.
 
-- `GET /` - Event list view (HTML)
-- `GET /calendar` - Calendar view (HTML)
-- `GET /event/{id}` - Event detail (HTML)
-- `GET /events` - Event list partial (HTMX)
-- `GET /api/events` - Events JSON (for FullCalendar)
-- `GET /api/sources` - Source status JSON
-- `GET /api/stats` - Statistics JSON
-
-## Tech Stack
-
-- **Python 3.11+**
-- **FastAPI** - Web framework
-- **Playwright** - Browser automation
-- **APScheduler** - Job scheduling
-- **SQLite + FTS5** - Database with full-text search
-- **HTMX** - Dynamic UI without heavy JavaScript
-- **Tailwind CSS** - Styling (via CDN)
-- **FullCalendar** - Calendar component
-
-## Development
+## Development and verification
 
 ```bash
-# Install with dev dependencies
-pip install -e ".[dev]"
-
-# Run with auto-reload
-python -m eventscout.main --debug
-
-# Test a specific scraper
-python -m eventscout.scraper.engine --source funcheap --once
-
-# Check database
-sqlite3 data/eventscout.db "SELECT COUNT(*) FROM events"
+.venv/bin/pytest --quiet
+.venv/bin/pytest --cov=eventscout --cov-report=term-missing
+.venv/bin/ruff format --check .
+.venv/bin/ruff check .
+.venv/bin/python -m compileall -q eventscout
 ```
+
+The test suite covers parser contracts, SF-only filtering, recurring occurrence dates, cross-source deduplication, false-positive prevention, separate showtimes, source provenance, refresh idempotency, stale handling, cancellation propagation, and all HTML/API routes.
 
 ## License
 
-MIT
+[MIT](LICENSE)
