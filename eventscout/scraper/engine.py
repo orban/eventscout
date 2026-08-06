@@ -6,30 +6,61 @@ import importlib
 import logging
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
+from weakref import WeakKeyDictionary
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 from eventscout.config import load_sources
-from eventscout.database import Database
+from eventscout.database import Database, Source
+from eventscout.projection import project
 from eventscout.scraper.browser import BrowserManager, fetch_html
 from eventscout.scraper.parsers.base import BaseParser, SourceConfig
 
 logger = logging.getLogger(__name__)
+
+# One projection writer at a time: scheduler jobs interleave at await points, so two
+# sources finishing together must not each project from the other's half-written state.
+# Keyed by loop because a process may run several event loops over its life and an
+# asyncio.Lock refuses to be shared across them.
+_projection_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
+
+
+def projection_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _projection_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _projection_locks[loop] = lock
+    return lock
 
 
 @dataclass
 class ScrapeResult:
     fetched_pages: int = 0
     parsed: int = 0
-    created: int = 0
-    merged: int = 0
-    updated: int = 0
+    observed: int = 0
+    projected: int = 0
     rejected: int = 0
     error: str | None = None
 
     def as_dict(self) -> dict:
         return asdict(self)
+
+
+def build_source_config(key: str, raw: dict) -> SourceConfig:
+    return SourceConfig(
+        key=key,
+        name=raw.get("name", key),
+        url=raw.get("url", ""),
+        parser=raw.get("parser", key),
+        priority=int(raw.get("priority", 0)),
+        schedule=raw.get("schedule", "0 */2 * * *"),
+        requires_js=raw.get("requires_js", False),
+        enabled=raw.get("enabled", True),
+        extra=raw.get("extra", {}),
+    )
 
 
 def build_source_urls(config: SourceConfig, reference_time: datetime | None = None) -> list[str]:
@@ -50,16 +81,26 @@ def build_source_urls(config: SourceConfig, reference_time: datetime | None = No
 
 
 class ScraperEngine:
-    def __init__(self, db: Database | None = None):
+    def __init__(self, db: Database | None = None, sources_path: Path | None = None):
         self.db = db or Database()
+        self.sources_path = sources_path
         self.scheduler = AsyncIOScheduler()
         self.parsers: dict[str, BaseParser] = {}
+        # Every yaml source, disabled ones included: the projection reads membership
+        # from this registry, and a disabled source has to look retired, not absent.
+        self.source_configs: dict[str, SourceConfig] = {}
         self._browser: BrowserManager | None = None
 
     async def start(self) -> None:
         logger.info("Starting scraper engine")
-        for source_id, config in load_sources().items():
-            self._register_source(source_id, config)
+        self.source_configs = {
+            key: build_source_config(key, raw)
+            for key, raw in load_sources(self.sources_path, include_disabled=True).items()
+        }
+        for config in self.source_configs.values():
+            if config.enabled:
+                self._register_source(config)
+        await self._rebuild_projection()
         self.scheduler.start()
         logger.info("Scheduler started with %d sources", len(self.parsers))
 
@@ -70,31 +111,35 @@ class ScraperEngine:
             await self._browser.stop()
             self._browser = None
 
-    def _register_source(self, source_id: str, raw: dict) -> None:
-        config = SourceConfig(
-            key=source_id,
-            name=raw.get("name", source_id),
-            url=raw.get("url", ""),
-            parser=raw.get("parser", source_id),
-            priority=int(raw.get("priority", 0)),
-            schedule=raw.get("schedule", "0 */2 * * *"),
-            requires_js=raw.get("requires_js", False),
-            enabled=raw.get("enabled", True),
-            extra=raw.get("extra", {}),
-        )
-        parser = self._load_parser(config)
-        if not parser:
-            logger.error("No parser found for %s", source_id)
+    async def _rebuild_projection(self) -> None:
+        """Repair on boot, so a crash mid-transaction or a projection fix heals itself."""
+        if not self.source_configs:
+            logger.warning("No sources loaded; skipping startup projection rebuild")
             return
-        self.parsers[source_id] = parser
-        self.db.get_or_create_source(config.key, config.name, config.priority)
-        self.scheduler.add_job(
-            self._run_scraper,
-            trigger=CronTrigger.from_crontab(config.schedule),
-            args=[source_id],
-            id=f"scrape_{source_id}",
-            replace_existing=True,
-        )
+        async with projection_lock():
+            events = self.db.rebuild_projection(self.source_configs.values())
+        logger.info("Startup rebuild projected %d events", events)
+
+    def _register_source(self, config: SourceConfig) -> None:
+        """A source that cannot be registered is skipped; the others still start."""
+        try:
+            parser = self._load_parser(config)
+            if not parser:
+                logger.error("No parser found for %s", config.key)
+                return
+            trigger = CronTrigger.from_crontab(config.schedule)
+            self.db.get_or_create_source(config.key, config.name, config.priority)
+            self.scheduler.add_job(
+                self._run_scraper,
+                trigger=trigger,
+                args=[config.key],
+                id=f"scrape_{config.key}",
+                replace_existing=True,
+            )
+            # Registered last: an unschedulable source must not be scrapeable either.
+            self.parsers[config.key] = parser
+        except Exception:
+            logger.exception("Skipping source with unusable config: %s", config.key)
 
     def _load_parser(self, config: SourceConfig) -> BaseParser | None:
         try:
@@ -127,6 +172,21 @@ class ScraperEngine:
             wait_for = parser.config.extra.get("wait_for")
             return await browser.fetch_page(url, wait_for=wait_for)
         return await fetch_html(url)
+
+    def _check_guards(self, config: SourceConfig, source: Source, parsed: int) -> None:
+        """Fail the run before it writes anything when the yield looks like a site change.
+
+        The drop-ratio floor only applies once a successful run has set a baseline, so a
+        source's first scrape is judged by `minimum_expected_events` alone.
+        """
+        minimum = int(config.extra.get("minimum_expected_events", 1))
+        if parsed < minimum:
+            raise RuntimeError(f"parser returned {parsed} events; minimum is {minimum}")
+        baseline = source.events_found or 0
+        if source.last_success_at and baseline and parsed * 2 < baseline:
+            raise RuntimeError(
+                f"parser returned {parsed} events; last successful run found {baseline}"
+            )
 
     async def _run_scraper(self, source_id: str) -> ScrapeResult:
         parser = self.parsers.get(source_id)
@@ -162,15 +222,20 @@ class ScraperEngine:
                     observations[event.source_event_id] = event
 
             result.parsed = len(observations)
-            minimum = int(parser.config.extra.get("minimum_expected_events", 1))
-            if result.parsed < minimum:
-                raise RuntimeError(f"parser returned {result.parsed} events; minimum is {minimum}")
+            self._check_guards(parser.config, source, result.parsed)
 
-            self.db.mark_source_events_stale(source.id)
-            for event in observations.values():
-                upsert = self.db.upsert_event_with_result(event)
-                setattr(result, upsert.status, getattr(result, upsert.status) + 1)
-            self.db.update_source_stats(source.id, success=True, events_found=result.parsed)
+            async with projection_lock():
+                now = datetime.now()
+                with self.db.connection(immediate=True) as conn:
+                    result.observed = self.db.replace_source_observations(
+                        conn, source.id, list(observations.values()), now=now
+                    )
+                    # Written before the projection so a source recovering from a stale
+                    # spell counts as fresh in the run that revived it, not the next one.
+                    self.db.record_source_run(
+                        conn, source.id, success=True, events_found=result.parsed, now=now
+                    )
+                    result.projected = project(conn, self.source_configs.values(), now)
             logger.info("Completed %s: %s", source_id, result.as_dict())
         except Exception as exc:
             logger.exception("Scrape failed for %s", source_id)

@@ -449,6 +449,31 @@ class Database:
                 conn.execute("SELECT * FROM sources WHERE key = ?", (key,)).fetchone()
             )
 
+    def record_source_run(
+        self,
+        conn: sqlite3.Connection,
+        source_id: int,
+        success: bool,
+        events_found: int,
+        now: datetime | None = None,
+    ) -> None:
+        """Record a run inside the caller's transaction, so the projection sees it."""
+        now = now or datetime.now()
+        if not success:
+            conn.execute(
+                "UPDATE sources SET last_scraped = ?, last_success = FALSE WHERE id = ?",
+                (now, source_id),
+            )
+            return
+        conn.execute(
+            """
+            UPDATE sources
+            SET last_scraped = ?, last_success = TRUE, last_success_at = ?, events_found = ?
+            WHERE id = ?
+            """,
+            (now, now, events_found, source_id),
+        )
+
     def update_source_stats(
         self,
         source_id: int,
@@ -457,22 +482,8 @@ class Database:
         now: datetime | None = None,
     ) -> None:
         """Record a run; a failure leaves the last successful count and time intact."""
-        now = now or datetime.now()
         with self.connection() as conn:
-            if not success:
-                conn.execute(
-                    "UPDATE sources SET last_scraped = ?, last_success = FALSE WHERE id = ?",
-                    (now, source_id),
-                )
-                return
-            conn.execute(
-                """
-                UPDATE sources
-                SET last_scraped = ?, last_success = TRUE, last_success_at = ?, events_found = ?
-                WHERE id = ?
-                """,
-                (now, now, events_found, source_id),
-            )
+            self.record_source_run(conn, source_id, success, events_found, now)
 
     def get_all_sources(self) -> list[Source]:
         with self.connection() as conn:
