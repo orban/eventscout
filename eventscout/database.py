@@ -339,6 +339,28 @@ class Database:
         finally:
             conn.close()
 
+    @contextmanager
+    def snapshot(self) -> Iterator[sqlite3.Connection]:
+        """A read connection pinned to one WAL snapshot.
+
+        Bare SELECTs run in autocommit, so consecutive queries on one connection can
+        still straddle a projection commit; the explicit BEGIN makes the first read
+        take a snapshot that holds until the context closes. Pass the connection to
+        the read accessors so a logical read reports one consistent state.
+        """
+        with self.connection() as conn:
+            conn.execute("BEGIN")
+            yield conn
+
+    @contextmanager
+    def _read_conn(self, conn: sqlite3.Connection | None) -> Iterator[sqlite3.Connection]:
+        """Reuse the caller's connection when given one; open a fresh one otherwise."""
+        if conn is not None:
+            yield conn
+            return
+        with self.connection() as fresh:
+            yield fresh
+
     def _init_schema(self) -> None:
         with self.connection() as conn:
             migrated = False
@@ -674,8 +696,10 @@ class Database:
         ).fetchone()
         return _row_to_event(row)
 
-    def get_event_sources(self, event_id: int) -> list[EventSource]:
-        with self.connection() as conn:
+    def get_event_sources(
+        self, event_id: int, conn: sqlite3.Connection | None = None
+    ) -> list[EventSource]:
+        with self._read_conn(conn) as conn:
             rows = conn.execute(
                 """
                 SELECT observation.*, sources.name AS source_name,
@@ -713,7 +737,9 @@ class Database:
             for row in rows
         ]
 
-    def get_events(self, filters: EventFilters | None = None) -> list[Event]:
+    def get_events(
+        self, filters: EventFilters | None = None, conn: sqlite3.Connection | None = None
+    ) -> list[Event]:
         filters = filters or EventFilters()
         conditions: list[str] = []
         params: list = []
@@ -744,7 +770,7 @@ class Database:
 
         where = " AND ".join(conditions) if conditions else "1=1"
         params.extend([filters.limit, filters.offset])
-        with self.connection() as conn:
+        with self._read_conn(conn) as conn:
             rows = conn.execute(
                 f"""
                 SELECT events.*,
@@ -762,13 +788,15 @@ class Database:
             ).fetchall()
         return [_row_to_event(row) for row in rows]
 
-    def get_event_by_id(self, event_id: int) -> Event | None:
-        with self.connection() as conn:
+    def get_event_by_id(
+        self, event_id: int, conn: sqlite3.Connection | None = None
+    ) -> Event | None:
+        with self._read_conn(conn) as conn:
             row = conn.execute("SELECT id FROM events WHERE id = ?", (event_id,)).fetchone()
             return self._get_event_with_sources(conn, event_id) if row else None
 
-    def get_categories(self) -> list[str]:
-        with self.connection() as conn:
+    def get_categories(self, conn: sqlite3.Connection | None = None) -> list[str]:
+        with self._read_conn(conn) as conn:
             rows = conn.execute(
                 """
                 SELECT DISTINCT category FROM events
@@ -778,7 +806,9 @@ class Database:
             ).fetchall()
         return [row["category"] for row in rows]
 
-    def get_event_count(self, start_date: datetime | None = None) -> int:
+    def get_event_count(
+        self, start_date: datetime | None = None, conn: sqlite3.Connection | None = None
+    ) -> int:
         """Count listable events on `get_events`' own semantics, sharing its date bound.
 
         Callers that pass the same `start_date` they listed with get a header count that
@@ -786,21 +816,22 @@ class Database:
         """
         where = f"WHERE {START_DATE_CONDITION}" if start_date else ""
         params = [start_date, start_date] if start_date else []
-        with self.connection() as conn:
+        with self._read_conn(conn) as conn:
             row = conn.execute(f"SELECT COUNT(*) AS count FROM events {where}", params).fetchone()
             return row["count"]
 
-    def get_observation_count(self) -> int:
+    def get_observation_count(self, conn: sqlite3.Connection | None = None) -> int:
         """Count observations backing a canonical event; unprojected rows collapse nothing."""
-        with self.connection() as conn:
+        with self._read_conn(conn) as conn:
             row = conn.execute(
                 "SELECT COUNT(*) AS count FROM event_observations WHERE event_id IS NOT NULL"
             ).fetchone()
             return row["count"]
 
     def get_deduplication_stats(self) -> dict[str, int]:
-        events = self.get_event_count()
-        observations = self.get_observation_count()
+        with self.snapshot() as conn:
+            events = self.get_event_count(conn=conn)
+            observations = self.get_observation_count(conn=conn)
         return {
             "canonical_events": events,
             "source_observations": observations,

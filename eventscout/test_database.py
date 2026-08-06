@@ -429,6 +429,38 @@ def test_a_replace_inside_a_failed_transaction_leaves_the_previous_set_intact(tm
     assert set(observations(db, source.id)) == {"original"}
 
 
+def test_a_snapshot_read_does_not_see_a_projection_that_commits_midway(tmp_path):
+    db = Database(tmp_path / "events.db")
+    source = db.get_or_create_source("solo", "Solo Source", priority=1)
+    first = make_event(
+        title="First Show",
+        start_time=datetime(2026, 8, 12, 20, 0),
+        venue_name="Venue One",
+        source_id=source.id,
+        source_event_id="one",
+        url="https://solo.example/one",
+    )
+    second = make_event(
+        title="Second Show",
+        start_time=datetime(2026, 8, 13, 20, 0),
+        venue_name="Venue Two",
+        source_id=source.id,
+        source_event_id="two",
+        url="https://solo.example/two",
+    )
+    observe(db, source, [first])
+    project_all(db, source)
+
+    with db.snapshot() as conn:
+        before = db.get_event_count(conn=conn)
+        observe(db, source, [first, second])
+        project_all(db, source)
+        inside = db.get_event_count(conn=conn)
+
+    assert before == inside == 1
+    assert db.get_event_count() == 2
+
+
 def test_a_listing_reports_itself_stale_only_when_its_source_went_quiet(tmp_path):
     """The payload's is_stale mirrors the projection's TTL suppression of the source."""
     db = Database(tmp_path / "events.db")
