@@ -10,7 +10,7 @@ import asyncio
 import json
 import logging
 import re
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -69,7 +69,7 @@ class _Rewriter:
         fragment = f"#{parts.fragment}" if parts.fragment else ""
         return f"{self.base}{mapped}{fragment}" or "/"
 
-    def rewrite_page(self, html: str, *, updated_at: datetime, config: dict) -> str:
+    def rewrite_page(self, html: str, *, config: dict) -> str:
         soup = BeautifulSoup(html, "html.parser")
         for script in soup.find_all("script", src=True):
             if "htmx" in script["src"]:
@@ -85,7 +85,10 @@ class _Rewriter:
         if footer and footer.div:
             stamp = soup.new_tag("p")
             stamp["class"] = "text-xs"
-            stamp.string = f"Snapshot updated {updated_at.strftime('%b %d, %Y %H:%M UTC')}"
+            # The export's `now` stays naive-local for database queries; the visible
+            # stamp takes its own aware UTC reading so the label is truthful.
+            stamped = datetime.now(UTC).strftime("%b %d, %Y %H:%M UTC")
+            stamp.string = f"Snapshot updated {stamped}"
             footer.div.append(stamp)
         body = soup.find("body")
         if body:
@@ -241,7 +244,7 @@ async def _export(output: Path, base_path: str, now: datetime) -> dict:
                 for page, html in await _crawl_list(client, date, category):
                     relative = _list_path(page, date, category) + "index.html"
                     rendered = rewriter.rewrite_page(
-                        html, updated_at=now, config=page_config(f"{base}/" or "/")
+                        html, config=page_config(f"{base}/" or "/")
                     )
                     _write(output, relative, rendered)
                     written["list_pages"] += 1
@@ -252,7 +255,7 @@ async def _export(output: Path, base_path: str, now: datetime) -> dict:
                 if response.status_code != 200:
                     continue
                 rendered = rewriter.rewrite_page(
-                    response.text, updated_at=now, config=page_config(f"{base}/" or "/")
+                    response.text, config=page_config(f"{base}/" or "/")
                 )
                 _write(output, f"/event/{event.id}/index.html", rendered)
                 written["detail_pages"] += 1
@@ -262,7 +265,7 @@ async def _export(output: Path, base_path: str, now: datetime) -> dict:
                 "fetch(`/api/events?${params}`)", f"fetch(`{base}/api/events.json`)"
             ).replace("fetch('/api/stats')", f"fetch('{base}/api/stats.json')")
             rendered = rewriter.rewrite_page(
-                calendar_html, updated_at=now, config=page_config(f"{base}/" or "/")
+                calendar_html, config=page_config(f"{base}/" or "/")
             )
             _write(output, "/calendar/index.html", rendered)
 
